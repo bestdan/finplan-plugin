@@ -14,7 +14,9 @@ differ. So this file must run unchanged inside ``finplan.py``: stdlib only, Pyth
 or a full document) into the state file, or installs a full document served as a
 ``urls.data`` download (``--from-url``), and writes nothing unless the result
 reproduces the server's ``state_hash``. ``hash`` prints a file's content hash, the
-value ``save --expect-hash`` compares.
+value ``save --expect-hash`` compares. Each save keeps a copy of what it wrote as
+``<file>.last-saved.json``, and ``check-saved`` compares the file with it, to catch an
+edit made outside ``save`` and show what changed.
 """
 
 from __future__ import annotations
@@ -103,7 +105,8 @@ exit codes (shared with fpt; one table for every command):
      keys the state file holds (error: dropped_keys)
   3  hash mismatch or stale write: the rebuilt document does not match the
      server's state_hash, or the file changed since --expect-hash was
-     recorded; nothing was written
+     recorded; nothing was written. Also check-saved: the file changed outside
+     save since the last save
   4  local I/O: a file could not be read or written
   5  authentication (reserved)
   6  network: a --from-url download could not reach the server
@@ -792,6 +795,87 @@ def _install_new(tmp_path: str, out_path: str) -> bool:
     return True
 
 
+def _record_path(path: str) -> str:
+    """Where ``save`` keeps a copy of what it last wrote to ``path``."""
+    return path + ".last-saved.json"
+
+
+def _write_record(path: str, data: bytes, warnings: list[Any]) -> None:
+    """Keep ``data``, the bytes just installed at ``path``, as ``<path>.last-saved.json``.
+
+    A copy and not a bare hash, so that a later :func:`check_saved` can name the field
+    that changed, not just say that something did. It is the bytes as written, unknown
+    keys included, so a file carrying keys FinPlan does not define (``_notes``) matches
+    its record after every save. Called under the file lock, after the replace. The
+    state file is already installed, so a record that cannot be written is a warning,
+    and the old record is removed: left behind, it would report this save as an outside
+    change.
+    """
+    try:
+        _replace_with(_record_path(path), data)
+    except OSError as exc:
+        _remove_quietly(_record_path(path))
+        warnings.append(
+            f"could not record this save beside {path} ({exc}), so a later edit made "
+            "outside `save` will not be detected"
+        )
+
+
+def _record_duplicate(path: str, data: bytes, warnings: list[Any]) -> None:
+    """Make ``data``, a file that already holds a save's result, the record. Under the lock.
+
+    A duplicate delivery writes no state file, but it is still a save of that result,
+    and a record left over from an earlier save would report it as an outside change.
+    That is the usual way to accept an outside edit: send the edited file through
+    ``manage_state`` and save the response, which on the same day reproduces the file
+    exactly (the server stamps ``last_updated`` with the date alone). The record is
+    rewritten only when it differs, so a retried save does not touch it.
+    """
+    try:
+        with open(_record_path(path), "rb") as handle:
+            if content_hash(handle.read()) == content_hash(data):
+                return
+    except OSError:
+        pass
+    _write_record(path, data, warnings)
+
+
+def _accept_duplicate(path: str, result_hash: str | None, warnings: list[Any]) -> None:
+    """Record the file at ``path`` after a duplicate delivery found before the lock.
+
+    Takes the lock and re-reads the file, so only a file that still holds the result
+    is recorded. The save already succeeded, so a failure here is a warning.
+    """
+    try:
+        with _file_lock(path, warnings):
+            current = _read_destination(path)
+            if current.data is not None and current.state_hash == result_hash:
+                _record_duplicate(path, current.data, warnings)
+    except (OSError, _SaveError) as exc:
+        warnings.append(
+            f"could not record this save beside {path} ({exc}), so `check-saved` may "
+            "report it as an outside change"
+        )
+
+
+def refresh_record(path: str) -> bool:
+    """Record the file now at ``path`` as the last save; True if the record was written.
+
+    For a caller whose save ran in another program that does not write the record (an
+    older ``fpt``): that save succeeded, so the file on disk is what it saved.
+    """
+    warnings: list[Any] = []
+    try:
+        with _file_lock(path, warnings):
+            current = _read_destination(path)
+            if current.data is None:
+                return False
+            _write_record(path, current.data, warnings)
+    except (OSError, _SaveError):
+        return False
+    return not any("could not record" in str(w) for w in warnings)
+
+
 def _install(
     document: dict[str, Any],
     out_path: str,
@@ -803,7 +887,7 @@ def _install(
     """Write ``document`` to ``out_path`` if the file is still the one edited.
 
     Under the per-file lock: re-read the file; if it already holds the result
-    (a duplicate delivery), write nothing; otherwise check it is the file the edit
+    (a duplicate delivery), write nothing but the record; otherwise check it is the file the edit
     was made against, keep it as ``<file>.bak``, and replace it through a unique
     temporary file. Returns whether anything was written, and the file as found.
 
@@ -815,7 +899,8 @@ def _install(
     try:
         with _file_lock(out_path, warnings):
             current = _read_destination(out_path)
-            if current.state_hash == result_hash:
+            if current.state_hash == result_hash and current.data is not None:
+                _record_duplicate(out_path, current.data, warnings)
                 return False, current
             _check_fresh(out_path, expected, current, response, keep_pending=True)
             tmp_path = _write_temp(out_path, data)
@@ -830,6 +915,7 @@ def _install(
                     os.replace(tmp_path, out_path)
             finally:
                 _remove_quietly(tmp_path)
+            _write_record(out_path, data, warnings)
     except OSError as exc:
         raise _SaveError(
             EXIT_LOCAL_IO,
@@ -1118,10 +1204,12 @@ def _save(args: argparse.Namespace) -> dict[str, Any]:
     out_path = args.out if args.out else args.state
     current = _read_destination(out_path)
     loaded = _load_response(args, current)
-    if loaded is None:
-        return _duplicate_envelope({"state_hash": args.state_hash}, out_path, current, [])
-    response = loaded
     warnings: list[Any] = []
+    if loaded is None:
+        if not args.dry_run:
+            _accept_duplicate(out_path, args.state_hash, warnings)
+        return _duplicate_envelope({"state_hash": args.state_hash}, out_path, current, warnings)
+    response = loaded
     response_warnings = response.get("warnings")
     if isinstance(response_warnings, list):
         warnings.extend(response_warnings)
@@ -1131,11 +1219,13 @@ def _save(args: argparse.Namespace) -> dict[str, Any]:
     expected: str | None = args.expect_hash or None
 
     # A response whose result the file already holds was delivered before: that
-    # is success, and nothing is written. Checked before the delta is applied,
+    # is success, and only the record is written. Checked before the delta is applied,
     # because applying a delta twice is what it must never do, and before the
     # --expect-hash requirement, because a retried create arrives without one.
     response_hash = response.get("state_hash")
     if isinstance(response_hash, str) and current.state_hash == response_hash:
+        if not args.dry_run:
+            _accept_duplicate(out_path, response_hash, warnings)
         return _duplicate_envelope(response, out_path, current, warnings)
 
     if current.exists and expected is None and not args.dry_run:
@@ -1345,6 +1435,207 @@ def _cmd_hash(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+_MAX_CHANGES = 20
+_MAX_VALUE_CHARS = 80
+
+
+def _show(value: Any) -> str:
+    """``value`` as compact JSON, cut to :data:`_MAX_VALUE_CHARS`."""
+    text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return text if len(text) <= _MAX_VALUE_CHARS else text[: _MAX_VALUE_CHARS - 1] + "…"
+
+
+class _Changes:
+    """The differences :func:`_diff` finds: the first :data:`_MAX_CHANGES`, and a count of all."""
+
+    def __init__(self) -> None:
+        self.shown: list[dict[str, Any]] = []
+        self.total = 0
+
+
+def _diff(before: Any, after: Any, path: _KeyPath, out: _Changes) -> None:
+    """Record every leaf-level difference between two JSON values in ``out``.
+
+    Objects compare by key, lists by index (so removing an item from the middle of a
+    list reads as the items after it changing, which is still where to look). A value
+    whose type changed is reported whole. Every difference is counted, and the first
+    :data:`_MAX_CHANGES` are kept, so the caller can say exactly how many it left out.
+    """
+    if isinstance(before, dict) and isinstance(after, dict):
+        for key in before:
+            if key not in after:
+                _diff_leaf(path + (key,), before[key], None, "removed", out)
+            else:
+                _diff(before[key], after[key], path + (key,), out)
+        for key in after:
+            if key not in before:
+                _diff_leaf(path + (key,), None, after[key], "added", out)
+    elif isinstance(before, list) and isinstance(after, list):
+        for index in range(max(len(before), len(after))):
+            if index >= len(after):
+                _diff_leaf(path + (index,), before[index], None, "removed", out)
+            elif index >= len(before):
+                _diff_leaf(path + (index,), None, after[index], "added", out)
+            else:
+                _diff(before[index], after[index], path + (index,), out)
+    elif type(before) is not type(after) or before != after:
+        _diff_leaf(path, before, after, "changed", out)
+
+
+def _diff_leaf(path: _KeyPath, before: Any, after: Any, kind: str, out: _Changes) -> None:
+    out.total += 1
+    if len(out.shown) >= _MAX_CHANGES:
+        return
+    change: dict[str, Any] = {"pointer": _pointer(path), "change": kind}
+    if kind != "added":
+        change["before"] = _show(before)
+    if kind != "removed":
+        change["after"] = _show(after)
+    out.shown.append(change)
+
+
+def check_saved(
+    path: str, restore: bool = False, warnings: list[Any] | None = None
+) -> dict[str, Any]:
+    """Compare the state file with the record of what ``save`` last wrote to it.
+
+    Returns ``{"path", "status", ...}`` with ``status`` one of:
+
+    * ``no_record``: nothing to compare with (a file that predates the record, one
+      never saved here, or an unreadable record). Not a change.
+    * ``match``: the file holds what was last saved. Compared by :func:`content_hash`,
+      so a reformatted file with the same content still matches.
+    * ``changed``: the file differs, or is gone. ``changes`` lists up to
+      :data:`_MAX_CHANGES` differences as JSON Pointer, ``before`` and ``after``;
+      ``more_changes`` says how many were left out; ``record`` names the copy.
+    * ``restored``: with ``restore``, a ``changed`` file was put back (:func:`_restore`).
+
+    Runs under the lock ``save`` holds, so it never reads a save half done (the state
+    file replaced, the record not yet), which would read as a change, and a restore
+    puts back the record it compared, not one a save wrote since. Where the lock
+    cannot be taken (a directory this user cannot write), a check without ``restore``
+    goes ahead unlocked and says so in ``warnings``.
+
+    Raises:
+        _SaveError: the state file cannot be read and there is no record to say it was
+            deleted, or a restore cannot write.
+    """
+    if warnings is None:
+        warnings = []
+    if not os.path.lexists(path) and not os.path.lexists(_record_path(path)):
+        raise _missing_state_file(path)
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(_file_lock(path, warnings))
+        except OSError as exc:
+            if restore:
+                raise _SaveError(
+                    EXIT_LOCAL_IO,
+                    f"cannot lock state file {path!r} to restore it: {exc}",
+                    "Check that the directory is writable; the file is unchanged.",
+                    source="state file",
+                ) from exc
+            warnings.append(
+                f"could not lock {path} ({exc}), so a save running at the same time "
+                "could read as a change"
+            )
+        result, recorded = _compare_with_record(path)
+        if restore and recorded is not None and result["status"] == "changed":
+            _restore(path, recorded, result)
+    return result
+
+
+def _missing_state_file(path: str) -> _SaveError:
+    return _SaveError(
+        EXIT_LOCAL_IO,
+        f"state file {path!r} does not exist",
+        'Check the path, or create the file with manage_state(action="create").',
+        source="state file",
+    )
+
+
+def _compare_with_record(path: str) -> tuple[dict[str, Any], bytes | None]:
+    """:func:`check_saved`'s comparison, and the record's bytes when there is one."""
+    record_path = _record_path(path)
+    result: dict[str, Any] = {"path": path, "record": record_path}
+    current = _read_destination(path)
+    try:
+        with open(record_path, "rb") as handle:
+            recorded = _Destination(handle.read())
+    except OSError:
+        recorded = _Destination(None)
+    if recorded.data is None or _state_hash_of_bytes(recorded.data) is None:
+        if not current.exists:
+            raise _missing_state_file(path)
+        result["status"] = "no_record"
+        return result, None
+    if current.content_hash == recorded.content_hash:
+        result["status"] = "match"
+        return result, recorded.data
+    result["status"] = "changed"
+    changes = _Changes()
+    if current.data is None:
+        result["deleted"] = True
+    else:
+        try:
+            now: Any = json.loads(current.data.decode("utf-8"))
+        except ValueError:
+            result["unparseable"] = True
+        else:
+            _diff(json.loads(recorded.data.decode("utf-8")), now, (), changes)
+    result["changes"] = changes.shown
+    result["more_changes"] = changes.total - len(changes.shown)
+    return result, recorded.data
+
+
+def _restore(path: str, recorded: bytes, result: dict[str, Any]) -> None:
+    """Put ``recorded`` back at ``path``, keeping the edited file as ``.bak``.
+
+    Called under the file lock, right after the comparison that found the change, so
+    the file it keeps and the record it restores are the ones that were compared.
+    """
+    kept = False
+    try:
+        current = _read_destination(path)
+        if current.data is not None:
+            _replace_with(path + ".bak", current.data)
+            kept = True
+        _replace_with(path, recorded)
+    except OSError as exc:
+        raise _SaveError(
+            EXIT_LOCAL_IO,
+            f"cannot restore state file {path!r}: {exc}",
+            "Check that the directory is writable; the file is unchanged.",
+            source="state file",
+        ) from exc
+    result["status"] = "restored"
+    # A deleted file had nothing to keep, and the `.bak` left by an earlier save is
+    # not the edited file, so it is not named.
+    if kept:
+        result["backup"] = path + ".bak"
+
+
+def _cmd_check_saved(args: argparse.Namespace) -> int:
+    """Report whether the state file changed outside ``save`` since the last save.
+
+    Prints one envelope whose ``data.status`` is ``match``, ``no_record`` or
+    ``changed``. Only ``changed`` exits non-zero (:data:`EXIT_HASH_MISMATCH`, 3, as a
+    stale write does: the file is not the one that was recorded), so a caller can
+    branch on the code. ``--restore`` puts the recorded document back on a change,
+    keeping the edited file as ``<file>.bak``: the status is then ``restored``, with
+    ``backup`` naming that file (absent when the file had been deleted), and it exits 0.
+    """
+    warnings: list[Any] = []
+    try:
+        result = check_saved(args.file, args.restore, warnings)
+    except _SaveError as exc:
+        sys.stderr.write(json.dumps(exc.to_json(), ensure_ascii=False) + "\n")
+        return exc.exit_code
+    envelope = _envelope(result, None, None, warnings)
+    sys.stdout.write(json.dumps(envelope, ensure_ascii=False) + "\n")
+    return EXIT_HASH_MISMATCH if result["status"] == "changed" else EXIT_OK
+
+
 def save_description(prog: str) -> str:
     """The ``save`` subcommand's help text, naming the command it runs under."""
     return (
@@ -1407,3 +1698,25 @@ def add_hash_arguments(parser: argparse.ArgumentParser) -> None:
     """Add ``hash``'s arguments to ``parser``."""
     parser.add_argument("file", help="the state file")
     parser.set_defaults(func=_cmd_hash)
+
+
+def add_check_saved_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add ``check-saved``'s arguments to ``parser``."""
+    parser.add_argument("file", help="the state file")
+    parser.add_argument(
+        "--restore",
+        action="store_true",
+        help="on a change, put the last-saved document back (the edited file is kept "
+        "as FILE.bak); only with the user's go-ahead",
+    )
+    parser.set_defaults(func=_cmd_check_saved)
+
+
+CHECK_SAVED_DESCRIPTION = (
+    "Report whether FILE changed outside `save` since the last save, which keeps a copy\n"
+    "of what it wrote as FILE.last-saved.json. data.status is match, no_record (no copy\n"
+    "to compare with: not a change) or changed, with data.changes naming up to 20 JSON\n"
+    "Pointers that differ, with before and after values, and data.more_changes counting\n"
+    "the rest. Exits 3 on changed. With --restore, a change is put back instead:\n"
+    "data.status is restored, data.backup names the kept edited file, and it exits 0."
+)

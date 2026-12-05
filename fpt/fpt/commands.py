@@ -57,3 +57,15 @@ def register_hash(subparsers: Any) -> None:
     )
     parser.add_argument("file", help="the state file")
     parser.set_defaults(func=_cmd_hash)
+
+
+def register_check_saved(subparsers: Any) -> None:
+    """Add ``fpt check-saved``."""
+    parser = subparsers.add_parser(
+        "check-saved",
+        help="report whether a state file changed outside save since the last save",
+        description=save.CHECK_SAVED_DESCRIPTION,
+        epilog=EXIT_CODES_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    save.add_check_saved_arguments(parser)

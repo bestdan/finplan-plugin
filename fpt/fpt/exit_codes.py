@@ -33,7 +33,8 @@ exit codes (shared with the plugin's finplan.py):
   0  success
   1  internal error (an uncaught exception; a bug)
   2  validation: bad arguments or input
-  3  hash mismatch or stale write: nothing was written
+  3  hash mismatch or stale write: nothing was written; or check-saved found a
+     state file changed outside save
   4  local I/O: a file could not be read or written
   5  authentication: not signed in, or the key was refused
   6  network: the server could not be reached

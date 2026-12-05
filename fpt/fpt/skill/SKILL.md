@@ -82,5 +82,6 @@ Branch on the code and its `error`, not the message.
 
 - `fpt save`: merge a `manage_state` response, or install a `urls.data` download, into the state file.
 - `fpt hash FILE`: print a file's content hash as `data.hash`, the value `--expect-hash` takes.
+- `fpt check-saved FILE`: report whether the state file changed outside `fpt save` since the last save. `data.status` is `match`, `no_record` (nothing to compare with, not a change) or `changed`, with `data.changes` naming up to 20 JSON Pointers that differ, each with its old and new value, and `data.more_changes` counting the rest; it exits 3 on `changed`. Run it before recording the hash for an edit, and show a change to the user: send it through `manage_state` and save, or restore it with `--restore`, which prints `data.status` `restored` and exits 0. Each save keeps what it wrote as `<state file>.last-saved.json`.
 - `fpt skills list` and `fpt skills install <agent>`: show this skill, and install it for an agent.
 - `fpt auth status`: show which server fpt is signed in to, as whom, where the key comes from (`environment`, `keychain` or `file`), the key's public `key_prefix` and when it expires. Run it when a command exits 5. `fpt auth login` and `fpt auth logout` are the user's to run: login opens a browser or asks them to approve a code, and logout signs them out.

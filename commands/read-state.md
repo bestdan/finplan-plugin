@@ -1,6 +1,8 @@
 ---
 description: Read FinPlan user state from a local JSON file using targeted jq queries to minimize token usage
-allowed-tools: Bash(jq *)
+allowed-tools:
+  - Bash(jq *)
+  - Bash(python3 *scripts/finplan.py *)
 argument-hint: [section] [file-path]
 ---
 
@@ -11,6 +13,13 @@ Read the user's financial plan state from the local JSON file with minimal token
 ## State file location
 
 Look for `*_finplan_state.json` or `finplan_state.json` in the current working directory. If multiple matches exist, use the most recently modified one.
+
+## Check the file first
+
+Before the first read of a session, run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/finplan.py check-saved <state file>`. It compares the file with the copy `finplan.py save` keeps of what it last wrote (`<state file>.last-saved.json`).
+
+- `data.status` is `match` or `no_record` (a file that predates the copy, or was never saved here): carry on. Neither is a change.
+- `changed`, with exit code 3: the file was **changed outside FinPlan since the last save**. Stop, and show the user `data.changes`, each a JSON Pointer with the old and new value, for example `/accounts/6/balance_cents` from `29630000` to `1200000`. A value that looks like dollars in a `*_cents` field is the usual slip. Do not read from the file as though it were right, and do not fix it with a shell. Offer the user two ways out: send the file through `manage_state` and save it with `/finplan:save-state`, which accepts the edit, or restore the last-saved document with `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/finplan.py check-saved <state file> --restore`, which keeps the edited file as `<state file>.bak` and reports `data.status` `restored`. Restore only once the user has chosen it.
 
 ## Arguments
 
