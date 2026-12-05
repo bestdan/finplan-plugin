@@ -543,19 +543,25 @@ def parse_callback(url: str, *, redirect_uri: str, expected_state: str) -> str:
     A wrong ``state`` is exit 2: it means the URL belongs to a different sign-in, and using
     its code would sign in to whatever that one was for.
     """
-    parsed = urllib.parse.urlsplit(url.strip())
+    not_this_callback = FptError(
+        ExitCode.VALIDATION,
+        "the URL is not this sign-in's callback",
+        f"Run `fpt auth login` again; the callback starts with {redirect_uri}.",
+        source="callback",
+    )
+    try:
+        # urlsplit rejects some hosts outright: an unclosed IPv6 bracket ("http://["),
+        # or one that changes under NFKC normalization.
+        parsed = urllib.parse.urlsplit(url.strip())
+    except ValueError as e:
+        raise not_this_callback from e
     expected = urllib.parse.urlsplit(redirect_uri)
     if (parsed.scheme, parsed.netloc, parsed.path) != (
         expected.scheme,
         expected.netloc,
         expected.path,
     ):
-        raise FptError(
-            ExitCode.VALIDATION,
-            "the URL is not this sign-in's callback",
-            f"Run `fpt auth login` again; the callback starts with {redirect_uri}.",
-            source="callback",
-        )
+        raise not_this_callback
     params = urllib.parse.parse_qs(parsed.query)
     if params.get("state", [""])[0] != expected_state:
         raise FptError(
