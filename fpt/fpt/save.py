@@ -236,6 +236,11 @@ def _load_json_object(path: str, label: str) -> dict[str, Any]:
             f"Check that {path!r} exists and is readable.",
             source=label,
         ) from exc
+    return _parse_json_object(text, path, label)
+
+
+def _parse_json_object(text: str, path: str, label: str) -> dict[str, Any]:
+    """Parse ``text``, read from ``path``, as a JSON object, or raise :class:`_SaveError`."""
     try:
         parsed: Any = json.loads(text)
     except json.JSONDecodeError as exc:
@@ -1093,6 +1098,21 @@ def _refuse_dropped_keys(
     )
 
 
+def _prior_state(args: argparse.Namespace, out_path: str, current: _Destination) -> dict[str, Any]:
+    """The state a delta is applied to: ``--state``, parsed.
+
+    When the save writes back to ``--state``, it is the bytes already read and
+    checked fresh, not a second read: a concurrent save landing between two reads
+    would have the delta replayed against the newer file and fail as a hash mismatch,
+    losing the response, instead of reaching the locked re-check in :func:`_install`
+    that reports the stale write and keeps it. A missing file is still read, for its
+    error.
+    """
+    if args.state != out_path or current.data is None:
+        return _load_json_object(args.state, "state file")
+    return _parse_json_object(current.data.decode("utf-8"), args.state, "state file")
+
+
 def _save(args: argparse.Namespace) -> dict[str, Any]:
     """Run ``save`` and return its envelope, or raise :class:`_SaveError`."""
     out_path = args.out if args.out else args.state
@@ -1161,7 +1181,7 @@ def _save(args: argparse.Namespace) -> dict[str, Any]:
         # Only the delta path needs the prior state, and reading it any earlier makes
         # `action=create` impossible: create is precisely the case with no state file
         # yet, and it returns a full document.
-        state = _load_json_object(args.state, "state file")
+        state = _prior_state(args, out_path, current)
         input_hash = compute_state_hash(state)
         document, summary = _apply_delta_to_document(state, changed, response.get("action"))
         # The server stamps last_updated during the mutation and hashes the result,
