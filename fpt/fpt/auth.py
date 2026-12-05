@@ -3,10 +3,13 @@
 Sign-in is the server's own OAuth flow: register a native client, then an
 authorization-code grant with PKCE and a redirect to a listener on ``127.0.0.1``. The
 server does not redirect to a loopback address by itself. It renders a hand-off page with
-a Continue button and a copy box (``routes/_loopback_callback_html.py``), so the listener
-hears back only after the user clicks Continue, and never when the browser is on another
-machine. Login therefore also reads a pasted callback URL from standard input, whichever
-arrives first.
+a Continue button (``routes/_loopback_callback_html.py``), so the listener hears back only
+after the user clicks Continue, and never when the browser is on another machine.
+
+A machine without a usable browser (over SSH, Linux with no display, or a browser that
+will not open) signs in with the device authorization grant (RFC 8628) instead: fpt prints
+a URL and a short code, and polls while the user approves in any browser.
+``dev_docs/decisions/2026-11-15-device-grant-for-headless-sign-in.md`` says why both.
 
 The token the server returns is an API key (``fp_live_…``) that lasts
 ``DEFAULT_OAUTH_TOKEN_DAYS``. There is no refresh grant and no revocation endpoint, so an
@@ -69,8 +72,12 @@ _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 KEYRING_SERVICE = "finplantools-fpt"
 CLIENT_NAME = "fpt"
 CALLBACK_PATH = "/callback"
-# How long login waits for the listener or a pasted URL before giving up.
+# How long login waits for the listener, or for a device approval, before giving up.
 LOGIN_TIMEOUT_SECONDS = 300
+DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code"
+# RFC 8628 §3.5: the interval when the server names none, and what slow_down adds to it.
+DEVICE_POLL_SECONDS = 5
+SLOW_DOWN_STEP_SECONDS = 5
 HTTP_TIMEOUT_SECONDS = 30
 # The auth answers are a few hundred bytes; a cap keeps a misbehaving server from filling memory.
 MAX_RESPONSE_BYTES = 64 * 1024
@@ -349,17 +356,23 @@ def require_credential(
 # ---------------------------------------------------------------------------
 
 
-def _send(request: urllib.request.Request, *, what: str) -> dict[str, Any]:
+def _send(
+    request: urllib.request.Request, *, what: str, oauth_errors: bool = False
+) -> dict[str, Any]:
     """Send ``request`` and return its JSON body, mapping failures to fpt's exit codes.
 
     A 401 or 403 is exit 5 with the hint to log in again: the server issues no refresh
-    token, so a new login is the only recovery.
+    token, so a new login is the only recovery. With ``oauth_errors``, a 400 that carries an
+    OAuth ``error`` code returns ``{"error": code}`` instead, for a device poll to act on.
     """
     try:
         with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
             body = response.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
-        detail = _error_detail(exc)
+        error = _error_code(exc)
+        if oauth_errors and exc.code == 400 and error:
+            return {"error": error}
+        detail = f", {error}" if error else ""
         if exc.code in (401, 403):
             raise FptError(
                 ExitCode.AUTH,
@@ -408,20 +421,20 @@ def _send(request: urllib.request.Request, *, what: str) -> dict[str, Any]:
     return cast("dict[str, Any]", parsed)
 
 
-def _error_detail(exc: urllib.error.HTTPError) -> str:
+def _error_code(exc: urllib.error.HTTPError) -> str | None:
     """The OAuth ``error`` code from an error body, never anything that could hold a secret."""
     try:
         raw = exc.read(MAX_RESPONSE_BYTES + 1)
         if len(raw) > MAX_RESPONSE_BYTES:
-            return ""
+            return None
         body: Any = json.loads(raw)
     except (ValueError, OSError):
-        return ""
+        return None
     if isinstance(body, dict):
         error = cast("dict[str, Any]", body).get("error")
-        if isinstance(error, str):
-            return f", {error}"
-    return ""
+        if isinstance(error, str) and error:
+            return error
+    return None
 
 
 def _post_json(url: str, payload: dict[str, Any], *, what: str) -> dict[str, Any]:
@@ -434,7 +447,9 @@ def _post_json(url: str, payload: dict[str, Any], *, what: str) -> dict[str, Any
     return _send(request, what=what)
 
 
-def _post_form(url: str, payload: dict[str, str], *, what: str) -> dict[str, Any]:
+def _post_form(
+    url: str, payload: dict[str, str], *, what: str, oauth_errors: bool = False
+) -> dict[str, Any]:
     request = build_request(
         url,
         method="POST",
@@ -444,7 +459,7 @@ def _post_form(url: str, payload: dict[str, str], *, what: str) -> dict[str, Any
             "Accept": "application/json",
         },
     )
-    return _send(request, what=what)
+    return _send(request, what=what, oauth_errors=oauth_errors)
 
 
 def verify_key(origin: str, credential: Credential) -> dict[str, Any]:
@@ -456,7 +471,7 @@ def verify_key(origin: str, credential: Credential) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Login: PKCE, the listener, and the pasted URL
+# Login: PKCE and the listener
 # ---------------------------------------------------------------------------
 
 
@@ -486,7 +501,7 @@ class _CallbackHandler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
             return
-        owner.results.put(("listener", f"{owner.redirect_uri}?{parsed.query}"))
+        owner.results.put(f"{owner.redirect_uri}?{parsed.query}")
         body = (
             b"<!doctype html><meta charset=utf-8><title>fpt</title>"
             b"<p>fpt received the sign-in. You can close this tab.</p>"
@@ -502,7 +517,7 @@ class _CallbackHandler(BaseHTTPRequestHandler):
 
 
 class _CallbackServer(HTTPServer):
-    def __init__(self, results: queue.Queue[tuple[str, str]]) -> None:
+    def __init__(self, results: queue.Queue[str]) -> None:
         super().__init__(("127.0.0.1", 0), _CallbackHandler)
         self.results = results
         self.origin = f"http://127.0.0.1:{self.server_address[1]}"
@@ -511,7 +526,7 @@ class _CallbackServer(HTTPServer):
 
 
 @contextmanager
-def _listener(results: queue.Queue[tuple[str, str]]) -> Generator[_CallbackServer, None, None]:
+def _listener(results: queue.Queue[str]) -> Generator[_CallbackServer, None, None]:
     server = _CallbackServer(results)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -520,17 +535,6 @@ def _listener(results: queue.Queue[tuple[str, str]]) -> Generator[_CallbackServe
     finally:
         server.shutdown()
         server.server_close()
-
-
-def _read_pasted(stream: TextIO, results: queue.Queue[tuple[str, str]]) -> None:
-    """Put the first non-empty line of ``stream`` on ``results``."""
-    try:
-        for line in stream:
-            if line.strip():
-                results.put(("paste", line.strip()))
-                return
-    except (OSError, ValueError):
-        return
 
 
 def parse_callback(url: str, *, redirect_uri: str, expected_state: str) -> str:
@@ -548,8 +552,8 @@ def parse_callback(url: str, *, redirect_uri: str, expected_state: str) -> str:
     ):
         raise FptError(
             ExitCode.VALIDATION,
-            "the pasted URL is not this sign-in's callback",
-            f"Paste the whole URL from the hand-off page's copy box; it starts with {redirect_uri}.",
+            "the URL is not this sign-in's callback",
+            f"Run `fpt auth login` again; the callback starts with {redirect_uri}.",
             source="callback",
         )
     params = urllib.parse.parse_qs(parsed.query)
@@ -574,26 +578,25 @@ def parse_callback(url: str, *, redirect_uri: str, expected_state: str) -> str:
         raise FptError(
             ExitCode.VALIDATION,
             "the callback URL carries no code",
-            "Paste the whole URL from the hand-off page's copy box.",
+            "Run `fpt auth login` again.",
             source="callback",
             pointer="/code",
         )
     return code
 
 
-def _await_code(
-    results: queue.Queue[tuple[str, str]], timeout: float, *, redirect_uri: str, state: str
-) -> str:
+def _await_code(results: queue.Queue[str], timeout: float, *, redirect_uri: str, state: str) -> str:
     """The authorization code from the first callback that belongs to this sign-in.
 
     Anything on this machine can reach the listener, and a web page can make the browser
     request it, so a callback with the wrong ``state`` is ignored rather than allowed to end
-    the sign-in. A pasted URL is the user's own, so a wrong one is reported at once.
+    the sign-in.
     """
     timed_out = FptError(
         ExitCode.AUTH,
         f"no sign-in arrived within {int(timeout)} seconds",
-        "Run `fpt auth login` again, and click Continue or paste the URL from the hand-off page.",
+        "Run `fpt auth login` again and click Continue on the page that follows sign-in. "
+        "If the browser is on another machine, run `fpt auth login --device`.",
         source="callback",
     )
     deadline = time.monotonic() + timeout
@@ -603,13 +606,13 @@ def _await_code(
         if remaining <= 0:
             raise timed_out
         try:
-            how, callback_url = results.get(timeout=remaining)
+            callback_url = results.get(timeout=remaining)
         except queue.Empty as exc:
             raise timed_out from exc
         try:
             return parse_callback(callback_url, redirect_uri=redirect_uri, expected_state=state)
         except FptError as error:
-            if how == "listener" and error.pointer == "/state":
+            if error.pointer == "/state":
                 continue
             raise
 
@@ -619,45 +622,175 @@ class LoginIO:
     """What login talks to besides the server, so tests can drive it."""
 
     open_browser: Callable[[str], bool]
-    stdin: TextIO
     stderr: TextIO
     timeout: float = LOGIN_TIMEOUT_SECONDS
+    sleep: Callable[[float], None] = time.sleep
+    clock: Callable[[], float] = time.monotonic
 
     @classmethod
     def default(cls) -> LoginIO:
-        return cls(webbrowser.open, sys.stdin, sys.stderr)
+        return cls(webbrowser.open, sys.stderr)
 
 
-def login(
-    origin: str,
-    stores: Stores,
-    io: LoginIO,
-    *,
-    open_browser: bool = True,
-) -> dict[str, Any]:
-    """Sign in to ``origin`` and store the key; return what ``auth login`` reports."""
-    results: queue.Queue[tuple[str, str]] = queue.Queue()
-    with _listener(results) as server:
-        redirect_uri = server.redirect_uri
-        client = _post_json(
-            f"{origin}/oauth/register",
-            {
-                "client_name": CLIENT_NAME,
-                "redirect_uris": [redirect_uri],
-                "grant_types": ["authorization_code"],
-                "response_types": ["code"],
-                "token_endpoint_auth_method": "none",
-            },
-            what="registering fpt with the server",
+def wants_device_grant(env: Mapping[str, str], platform: str) -> bool:
+    """Whether this machine has no browser the loopback sign-in could use.
+
+    Over SSH the browser that opens is on the wrong machine, if one opens at all, and Linux
+    with no display has none. A browser that fails to open is caught later, in ``login``.
+    """
+    if env.get("SSH_CONNECTION") or env.get("SSH_TTY"):
+        return True
+    return platform.startswith("linux") and not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"))
+
+
+def check_verification_uri(uri: str, origin: str) -> str:
+    """``uri`` if it is a bare page on ``origin`` itself, else exit 7.
+
+    The URL fpt prints is one the user will trust, so a server answer cannot point it
+    elsewhere, and it cannot carry the code as a one-click link.
+    """
+
+    def where(parsed: urllib.parse.SplitResult) -> tuple[str, str, int | None]:
+        default = {"https": 443, "http": 80}.get(parsed.scheme)
+        return parsed.scheme, (parsed.hostname or "").lower(), parsed.port or default
+
+    try:
+        page, server = urllib.parse.urlsplit(uri), urllib.parse.urlsplit(origin)
+        same = where(page) == where(server)
+        # Plain http only when the server itself is a loopback http server.
+        secure = page.scheme == "https" or server.hostname in _LOOPBACK_HOSTS
+        # Printed to a terminal, so no control characters that could rewrite what it shows.
+        bare = uri.isascii() and uri.isprintable()
+        bare = bare and not (page.username or page.password or page.query or page.fragment)
+    except ValueError:  # a malformed host or a port that is not a number
+        same = secure = bare = False
+    if not (same and secure and bare):
+        raise FptError(
+            ExitCode.SERVER,
+            "the server's sign-in page is not on the server fpt signs in to",
+            f"Run `fpt auth login` again, and check {SERVER_ENV}. Do not open that page.",
+            source="server",
         )
-        client_id = client.get("client_id")
-        if not isinstance(client_id, str) or not client_id:
+    return uri
+
+
+def _device_grant(origin: str, client_id: str, io: LoginIO) -> dict[str, Any]:
+    """Sign in with the device grant (RFC 8628) and return the token endpoint's answer."""
+    grant = _post_form(
+        f"{origin}/oauth/device_authorization",
+        {"client_id": client_id},
+        what="requesting a sign-in code",
+    )
+    device_code, user_code = grant.get("device_code"), grant.get("user_code")
+    # The code is printed for the user, so it may only be the short code it claims to be.
+    if not (
+        isinstance(device_code, str)
+        and device_code
+        and isinstance(user_code, str)
+        and 0 < len(user_code) <= 16
+        and user_code.isascii()
+        and user_code.replace("-", "").isalnum()
+    ):
+        raise FptError(
+            ExitCode.SERVER,
+            "requesting a sign-in code: no device_code or user_code in the answer",
+            "Try again; if it persists, the server is misbehaving.",
+            source="server",
+        )
+    page = check_verification_uri(str(grant.get("verification_uri", "")), origin)
+    interval = grant.get("interval")
+    interval = interval if isinstance(interval, int) and interval > 0 else DEVICE_POLL_SECONDS
+    expires_in = grant.get("expires_in")
+    lifetime = expires_in if isinstance(expires_in, int) and expires_in > 0 else io.timeout
+    # Never past fpt's own limit, however long the server says the code lives.
+    deadline = io.clock() + min(lifetime, io.timeout)
+    io.stderr.write(
+        f"To sign in, open this page in a browser on any device:\n{page}\n\n"
+        f"and enter the code: {user_code}\n\n"
+        "Enter it only if you ran `fpt auth login` yourself just now.\n"
+    )
+    io.stderr.flush()
+    stop_hint = "Run `fpt auth login` again to get a new code."
+    while True:
+        # The interval is the server's, so a long one (or many slow_downs) must not
+        # carry the wait past the deadline.
+        io.sleep(max(0.0, min(interval, deadline - io.clock())))
+        if io.clock() >= deadline:
             raise FptError(
-                ExitCode.SERVER,
-                "registering fpt with the server: no client_id in the answer",
-                "Try again; if it persists, the server is misbehaving.",
+                ExitCode.AUTH,
+                "the sign-in code was not approved in time",
+                stop_hint,
                 source="server",
             )
+        try:
+            answer = _post_form(
+                f"{origin}/oauth/token",
+                {
+                    "grant_type": DEVICE_GRANT_TYPE,
+                    "device_code": device_code,
+                    "client_id": client_id,
+                },
+                what="waiting for the sign-in to be approved",
+                oauth_errors=True,
+            )
+        except FptError as exc:
+            # A 5xx or an unreachable server is transient: the server keeps an approval
+            # for the next poll (RFC 8628 section 3.5), so back off and keep polling
+            # until the deadline rather than make the user start over with a new code.
+            if exc.exit_code not in (ExitCode.SERVER, ExitCode.NETWORK):
+                raise
+            interval += SLOW_DOWN_STEP_SECONDS
+            continue
+        error = answer.get("error")
+        if error is None:
+            return answer
+        if error == "authorization_pending":
+            continue
+        if error == "slow_down":
+            interval += SLOW_DOWN_STEP_SECONDS
+            continue
+        if error in ("access_denied", "expired_token"):
+            raise FptError(
+                ExitCode.AUTH, f"sign-in was not completed ({error})", stop_hint, source="server"
+            )
+        raise FptError(
+            ExitCode.AUTH,
+            f"waiting for the sign-in to be approved: {error}",
+            stop_hint,
+            source="server",
+        )
+
+
+def _register(origin: str, redirect_uris: list[str]) -> str:
+    """Register fpt as a public client for both grants, and return its ``client_id``."""
+    client = _post_json(
+        f"{origin}/oauth/register",
+        {
+            "client_name": CLIENT_NAME,
+            "redirect_uris": redirect_uris,
+            "grant_types": ["authorization_code", DEVICE_GRANT_TYPE],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        },
+        what="registering fpt with the server",
+    )
+    client_id = client.get("client_id")
+    if not isinstance(client_id, str) or not client_id:
+        raise FptError(
+            ExitCode.SERVER,
+            "registering fpt with the server: no client_id in the answer",
+            "Try again; if it persists, the server is misbehaving.",
+            source="server",
+        )
+    return client_id
+
+
+def _loopback_grant(origin: str, io: LoginIO, *, open_browser: bool) -> dict[str, Any]:
+    """Sign in through the browser and the listener; the device grant if no browser opens."""
+    results: queue.Queue[str] = queue.Queue()
+    with _listener(results) as server:
+        redirect_uri = server.redirect_uri
+        client_id = _register(origin, [redirect_uri])
         verifier, challenge = pkce_pair()
         state = secrets.token_urlsafe(32)
         authorize_url = f"{origin}/oauth/authorize?" + urllib.parse.urlencode(
@@ -671,34 +804,36 @@ def login(
             }
         )
         server.authorize_url = authorize_url
-        short_url = f"{server.origin}/"
 
         opened = False
         if open_browser:
             try:
                 opened = bool(io.open_browser(authorize_url))
-            except Exception:  # noqa: BLE001 - any failure to open means "print the URL"
+            except Exception:  # noqa: BLE001 - any failure to open means "no browser here"
                 opened = False
-        if opened:
-            lead = "Opened your browser to sign in."
-        else:
+        code = None
+        if opened or not open_browser:
+            # The short link: the authorize URL is long enough to wrap in a terminal, and
+            # clicking a wrapped link opens only its first line.
             lead = (
-                f"Open this link on this machine to sign in:\n{short_url}\n\n"
-                "Or, from a browser on another device, open:"
+                "Opened your browser to sign in."
+                if opened
+                else f"Open this link on this machine to sign in:\n{server.origin}/\n\n"
+                "or the full sign-in link:"
             )
-        io.stderr.write(
-            f"{lead}\n{authorize_url}\n\n"
-            "After signing in, click Continue on the page that follows.\n"
-            "If this machine's browser cannot reach fpt (over SSH, or on another device), "
-            "copy the URL from that page's box and paste it here, then press Enter.\n"
-        )
-        io.stderr.flush()
+            io.stderr.write(
+                f"{lead}\n{authorize_url}\n\n"
+                "After signing in, click Continue on the page that follows. The link works "
+                "only in a browser that can reach this machine: if yours is on another "
+                "device, run `fpt auth login --device` instead.\n"
+            )
+            io.stderr.flush()
+            code = _await_code(results, io.timeout, redirect_uri=redirect_uri, state=state)
 
-        reader = threading.Thread(target=_read_pasted, args=(io.stdin, results), daemon=True)
-        reader.start()
-        code = _await_code(results, io.timeout, redirect_uri=redirect_uri, state=state)
-
-    token_response = _post_form(
+    if code is None:
+        io.stderr.write("No browser opened, so sign in with a code instead.\n\n")
+        return _device_grant(origin, client_id, io)
+    return _post_form(
         f"{origin}/oauth/token",
         {
             "grant_type": "authorization_code",
@@ -709,6 +844,24 @@ def login(
         },
         what="exchanging the sign-in code",
     )
+
+
+def login(
+    origin: str,
+    stores: Stores,
+    io: LoginIO,
+    *,
+    open_browser: bool = True,
+    device: bool = False,
+) -> dict[str, Any]:
+    """Sign in to ``origin`` and store the key; return what ``auth login`` reports.
+
+    ``device`` skips the browser and uses the device grant from the start.
+    """
+    if device:
+        token_response = _device_grant(origin, _register(origin, []), io)
+    else:
+        token_response = _loopback_grant(origin, io, open_browser=open_browser)
     token = token_response.get("access_token")
     if not isinstance(token, str) or not token:
         raise FptError(
@@ -811,7 +964,17 @@ def logout(origin: str, stores: Stores, env: Mapping[str, str] | None = None) ->
 
 def _cmd_login(args: argparse.Namespace) -> int:
     origin = server_origin()
-    result = login(origin, Stores.default(), LoginIO.default(), open_browser=not args.no_browser)
+    # An explicit --no-browser asks for the loopback flow, so it beats auto-detection
+    # (someone forwarding the loopback port over SSH, say). --device still beats both.
+    detected = not args.no_browser and wants_device_grant(os.environ, sys.platform)
+    device = bool(args.device) or detected
+    result = login(
+        origin,
+        Stores.default(),
+        LoginIO.default(),
+        open_browser=not args.no_browser,
+        device=device,
+    )
     return emit(envelope(result["data"], warnings=result["warnings"]))
 
 
@@ -853,17 +1016,25 @@ def register_auth(subparsers: Any) -> None:
         help="sign in through the browser and store the key",
         description="Sign in through the browser (OAuth with PKCE) and store the key in the "
         "OS keychain, or in a mode-0600 file when the keychain cannot take it (none exists, "
-        "or it is locked). Click Continue on the page "
-        "that follows sign-in; over SSH, paste the URL from that page instead. The key lasts "
-        "30 days and cannot be refreshed: log in again when it expires.",
+        "or it is locked). Click Continue on the page that follows sign-in. Over SSH, on "
+        "Linux with no display, when no browser opens, or with --device, fpt prints a URL "
+        "and a code to enter in a browser on any device instead. The key lasts 30 days and "
+        "cannot be refreshed: log in again when it expires.",
         epilog=EXIT_CODES_HELP,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     login_parser.add_argument(
         "--no-browser",
         action="store_true",
-        help="print the sign-in URL instead of opening a browser, and wait for the pasted "
-        "callback URL",
+        help="print the sign-in URL to open on this machine instead of opening a browser; "
+        "this also keeps fpt from choosing the code flow over SSH or with no display, "
+        "where the browser must reach this machine through a forwarded port",
+    )
+    login_parser.add_argument(
+        "--device",
+        action="store_true",
+        help="sign in with a code entered in a browser on any device (for when this machine "
+        "has no browser)",
     )
     login_parser.set_defaults(func=_cmd_login)
 
@@ -897,6 +1068,7 @@ __all__ = [
     "LoginIO",
     "LoginRecord",
     "Stores",
+    "check_verification_uri",
     "login",
     "logout",
     "parse_callback",
@@ -907,4 +1079,5 @@ __all__ = [
     "server_origin",
     "status",
     "verify_key",
+    "wants_device_grant",
 ]
