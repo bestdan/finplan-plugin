@@ -23,11 +23,13 @@ Save to the same `*_finplan_state.json` file in the current working directory th
 3. **If the response carries `urls.data`**, it served the full document as a download: a `manage_state` call made with `full_document: "download"` (a `create`, or an edit that returned the whole document), `migrate_state`, or a sync tool that changed the state (`link_account`, `unlink_account`, `exclude_account`, a confirmed `reconcile_with_monarch` or `complete_synced_account`). Do not download it or read it. Pass the URL and the response's `content_hash` straight to `save`, then skip to step 6 and report the envelope this `save` prints:
 
    ```bash
-   python3 ${CLAUDE_PLUGIN_ROOT}/scripts/finplan.py save --state <file> --from-url <urls.data> --state-hash <content_hash> --expect-hash <hash>
+   python3 ${CLAUDE_PLUGIN_ROOT}/scripts/finplan.py save --state <file> --from-url <urls.data> --state-hash <content_hash> --expect-hash <hash> --state-ref <state_ref>
 
    # create: no state file yet, so no --expect-hash
-   python3 ${CLAUDE_PLUGIN_ROOT}/scripts/finplan.py save --state <file> --from-url <urls.data> --state-hash <content_hash>
+   python3 ${CLAUDE_PLUGIN_ROOT}/scripts/finplan.py save --state <file> --from-url <urls.data> --state-hash <content_hash> --state-ref <state_ref>
    ```
+
+   Pass the response's `state_ref` as `--state-ref` when it carries one, and leave the flag off when it does not. With `fpt` installed, the save records it, so the next edit's `finplan.py ref` hands the server's copy back without uploading the file.
 
    `save` downloads it only from the FinPlan server (or, for a local server, its download directory), checks it against `content_hash`, and installs it the same guarded way. Any other URL is refused.
 4. Otherwise, run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/finplan.py workdir`. It creates `~/.cache/finplan`, a directory only you can read, and prints its absolute path. A response can hold the whole plan, so it never goes in `/tmp`, which every account on the machine can read. Write the most recent `manage_state` response with the Write tool to `<that path>/response-<id>.json`, where `<id>` is the first 12 hex characters of the response's `state_hash`. Write it **exactly as the tool returned it**: every key, unedited, nothing added or removed. This works for every response shape: an `update_*` or `remove_*` delta, a person change, and a full document (`create`, `return_full_state=true`, or a migrated input).

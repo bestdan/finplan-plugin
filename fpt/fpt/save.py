@@ -1203,11 +1203,19 @@ def _prior_state(args: argparse.Namespace, out_path: str, current: _Destination)
 
 
 def _save(args: argparse.Namespace) -> dict[str, Any]:
-    """Run ``save`` and return its envelope, or raise :class:`_SaveError`."""
+    """Run ``save`` and return its envelope, or raise :class:`_SaveError`.
+
+    Sets ``args.result_state_ref`` to the ``state_ref`` the server stored the result
+    under, when the response or ``--state-ref`` names one, for a caller's ``on_saved``.
+    """
     out_path = args.out if args.out else args.state
     current = _read_destination(out_path)
     loaded = _load_response(args, current)
     warnings: list[Any] = []
+    given_ref = getattr(args, "state_ref", None)
+    response_ref = loaded.get("state_ref") if loaded is not None else None
+    ref = given_ref or response_ref
+    args.result_state_ref = ref if isinstance(ref, str) and ref else None
     if loaded is None:
         if not args.dry_run:
             _accept_duplicate(out_path, args.state_hash, warnings)
@@ -1414,6 +1422,10 @@ def _cmd_save(args: argparse.Namespace) -> int:
     except _SaveError as exc:
         sys.stderr.write(json.dumps(exc.to_json(), ensure_ascii=False) + "\n")
         return exc.exit_code
+    # fpt records the result's state_ref here, for `fpt ref`; finplan.py sets no hook.
+    on_saved = getattr(args, "on_saved", None)
+    if on_saved is not None:
+        on_saved(args, envelope)
     # A caller's own notices, after the server's: finplan.py adds one when it saved
     # here because the installed fpt is outside the range the plugin supports.
     envelope["metadata"]["warnings"].extend(getattr(args, "caller_warnings", []))
@@ -1694,7 +1706,22 @@ def add_save_arguments(parser: argparse.ArgumentParser, prog: str) -> None:
         help="save a full document even though it lacks keys the state file holds "
         "(they are deleted); only with the user's go-ahead",
     )
+    parser.add_argument(
+        "--state-ref",
+        default=None,
+        help="the response's state_ref, when it is not in --response (a --from-url "
+        "save); fpt keeps it for `fpt ref`, finplan.py ignores it",
+    )
     parser.set_defaults(func=_cmd_save, hash_command=f"{prog} hash")
+
+
+# For fpt's own commands, which save through this module without printing its envelope.
+SaveError = _SaveError
+
+
+def run_save(args: argparse.Namespace) -> dict[str, Any]:
+    """Run ``save`` with parsed ``args`` and return its envelope; raise :class:`SaveError`."""
+    return _save(args)
 
 
 def add_hash_arguments(parser: argparse.ArgumentParser) -> None:

@@ -1214,11 +1214,19 @@ def _prior_state(args: argparse.Namespace, out_path: str, current: _Destination)
 
 
 def _save(args: argparse.Namespace) -> dict[str, Any]:
-    """Run ``save`` and return its envelope, or raise :class:`_SaveError`."""
+    """Run ``save`` and return its envelope, or raise :class:`_SaveError`.
+
+    Sets ``args.result_state_ref`` to the ``state_ref`` the server stored the result
+    under, when the response or ``--state-ref`` names one, for a caller's ``on_saved``.
+    """
     out_path = args.out if args.out else args.state
     current = _read_destination(out_path)
     loaded = _load_response(args, current)
     warnings: list[Any] = []
+    given_ref = getattr(args, "state_ref", None)
+    response_ref = loaded.get("state_ref") if loaded is not None else None
+    ref = given_ref or response_ref
+    args.result_state_ref = ref if isinstance(ref, str) and ref else None
     if loaded is None:
         if not args.dry_run:
             _accept_duplicate(out_path, args.state_hash, warnings)
@@ -1425,6 +1433,10 @@ def _cmd_save(args: argparse.Namespace) -> int:
     except _SaveError as exc:
         sys.stderr.write(json.dumps(exc.to_json(), ensure_ascii=False) + "\n")
         return exc.exit_code
+    # fpt records the result's state_ref here, for `fpt ref`; finplan.py sets no hook.
+    on_saved = getattr(args, "on_saved", None)
+    if on_saved is not None:
+        on_saved(args, envelope)
     # A caller's own notices, after the server's: finplan.py adds one when it saved
     # here because the installed fpt is outside the range the plugin supports.
     envelope["metadata"]["warnings"].extend(getattr(args, "caller_warnings", []))
@@ -1705,7 +1717,22 @@ def add_save_arguments(parser: argparse.ArgumentParser, prog: str) -> None:
         help="save a full document even though it lacks keys the state file holds "
         "(they are deleted); only with the user's go-ahead",
     )
+    parser.add_argument(
+        "--state-ref",
+        default=None,
+        help="the response's state_ref, when it is not in --response (a --from-url "
+        "save); fpt keeps it for `fpt ref`, finplan.py ignores it",
+    )
     parser.set_defaults(func=_cmd_save, hash_command=f"{prog} hash")
+
+
+# For fpt's own commands, which save through this module without printing its envelope.
+SaveError = _SaveError
+
+
+def run_save(args: argparse.Namespace) -> dict[str, Any]:
+    """Run ``save`` with parsed ``args`` and return its envelope; raise :class:`SaveError`."""
+    return _save(args)
 
 
 def add_hash_arguments(parser: argparse.ArgumentParser) -> None:
@@ -1754,12 +1781,12 @@ _FPT_OFF = ("0", "off", "false", "no")
 # 0.1.0 was the bare skeleton, and 0.2.x saves a full document that deletes the
 # file's own keys (notes) without a word.
 _FPT_MIN = (0, 3, 0)  # the first fpt that refuses to drop them (dropped_keys)
-_FPT_BELOW = (0, 4, 0)  # the first fpt this plugin has not been checked against
-_FPT_RANGE = ">= 0.3.0, < 0.4.0"
+_FPT_BELOW = (0, 5, 0)  # the first fpt this plugin has not been checked against
+_FPT_REF_MIN = (0, 4, 0)  # the first fpt with `ref`
 # The release the install hint names. It must be a tagged release, since a dev-channel
 # sync tags nothing, and it must stay inside the range above. So it can lag fpt's own
 # version until a plugin release widens the range.
-_FPT_RECOMMENDED = (0, 3, 0)
+_FPT_RECOMMENDED = (0, 4, 0)
 # fpt ships in the public plugin repo's fpt/ directory, one fpt-v<version> tag per release.
 _FPT_SOURCE = "git+https://github.com/bestdan/finplan-plugin@fpt-v{version}#subdirectory=fpt"
 
@@ -1785,12 +1812,22 @@ def _fpt_version(stdout: str) -> tuple[int, int, int] | None:
     return int(parts[0]), int(parts[1]), int(parts[2])
 
 
-def _supported_fpt() -> tuple[str | None, str | None]:
-    """The fpt to save with, or None; and a warning for the envelope, or None.
+def _range_text(minimum: tuple[int, int, int]) -> str:
+    """The supported range from ``minimum`` up to :data:`_FPT_BELOW`, e.g. ``>= 0.3.0, < 0.5.0``."""
+    low = ".".join(str(part) for part in minimum)
+    high = ".".join(str(part) for part in _FPT_BELOW)
+    return f">= {low}, < {high}"
+
+
+def _supported_fpt(
+    minimum: tuple[int, int, int] = _FPT_MIN, fallback: str = "so finplan.py saved instead"
+) -> tuple[str | None, str | None]:
+    """The fpt to run, or None; and a warning for the envelope, or None.
 
     No fpt on PATH is the ordinary case for a plugin user and gets no warning. An fpt
-    that will not report a version, or reports one outside :data:`_FPT_RANGE`, is not
-    used, and the warning says how to bring the two back into step.
+    that will not report a version, or reports one outside ``minimum`` up to
+    :data:`_FPT_BELOW`, is not used, and the warning says how to bring the two back
+    into step. ``fallback`` says what the plugin did instead.
     """
     import shutil
     import subprocess
@@ -1805,10 +1842,10 @@ def _supported_fpt() -> tuple[str | None, str | None]:
             [executable, "--version"], capture_output=True, text=True, timeout=10, check=False
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return None, f"fpt at {executable} did not run ({exc}), so finplan.py saved instead."
+        return None, f"fpt at {executable} did not run ({exc}), {fallback}."
     version = _fpt_version(completed.stdout)
     shown = completed.stdout.strip() or "fpt (no version)"
-    if version is not None and _FPT_MIN <= version < _FPT_BELOW:
+    if version is not None and minimum <= version < _FPT_BELOW:
         return executable, None
     if version is not None and version >= _FPT_BELOW:
         fix = "Update the FinPlan plugin to a release that supports it."
@@ -1816,8 +1853,22 @@ def _supported_fpt() -> tuple[str | None, str | None]:
         fix = f"Reinstall it: `{fpt_install_command()}`."
     return None, (
         f"{shown} at {executable} is outside the range this plugin supports "
-        f"({_FPT_RANGE}), so finplan.py saved instead. {fix}"
+        f"({_range_text(minimum)}), {fallback}. {fix}"
     )
+
+
+def _without_option(argv: list[str], option: str) -> list[str]:
+    """``argv`` without ``option`` and its value, given as ``OPT VALUE`` or ``OPT=VALUE``."""
+    kept: list[str] = []
+    skip = False
+    for arg in argv:
+        if skip:
+            skip = False
+        elif arg == option:
+            skip = True
+        elif not arg.startswith(option + "="):
+            kept.append(arg)
+    return kept
 
 
 def _save_with_fpt_or_here(args: argparse.Namespace, argv: list[str]) -> int:
@@ -1832,9 +1883,17 @@ def _save_with_fpt_or_here(args: argparse.Namespace, argv: list[str]) -> int:
     executable, warning = _supported_fpt()
     if executable is not None:
         env = dict(os.environ)
+        server = _file_server_prefix()[: -len("/files/")]
         if not env.get(_FILE_SERVER_ENV):
-            env[_FILE_SERVER_ENV] = _file_server_prefix()[: -len("/files/")]
+            env[_FILE_SERVER_ENV] = server
+        # The state_ref a save records came from this plugin's server, so fpt files it
+        # under that server, as `finplan.py ref` will look it up.
+        env["FPT_SERVER_URL"] = server
         forwarded = ["save", *argv[1:]] if argv and argv[0] == "apply-delta" else argv
+        # `--state-ref` is new in fpt 0.4.0; an older fpt would refuse the whole save
+        # over it. Only fpt keeps the ref, so an older one is given the save without it.
+        if getattr(args, "state_ref", None) and _supported_fpt(_FPT_REF_MIN)[0] is None:
+            forwarded = _without_option(forwarded, "--state-ref")
         try:
             code = subprocess.run([executable, *forwarded], env=env, check=False).returncode
             # An fpt older than the one that writes `<file>.last-saved.json` leaves the
@@ -1857,6 +1916,42 @@ def _save_with_fpt_or_here(args: argparse.Namespace, argv: list[str]) -> int:
             warning = f"fpt at {executable} did not run ({exc}), so finplan.py saved instead."
     args.caller_warnings = [warning] if warning else []
     return _cmd_save(args)
+
+
+def _cmd_ref(args: argparse.Namespace) -> int:
+    """Print a ``state_ref`` for the state file through ``fpt ref``, when fpt can give one.
+
+    The ref must be on the server this plugin's MCP connection talks to, so fpt is pointed
+    at that server whatever ``FPT_SERVER_URL`` says; its sign-in for that server is used.
+    Without a supported fpt this fails with ``fpt_unavailable`` (exit 2), and the caller
+    passes the state inline as ``state_json``, as it would without fpt.
+    """
+    import subprocess
+
+    executable, warning = _supported_fpt(_FPT_REF_MIN, "so it gave no ref")
+    if executable is not None:
+        env = dict(os.environ)
+        server = _file_server_prefix()[: -len("/files/")]
+        env["FPT_SERVER_URL"] = server
+        env.setdefault(_FILE_SERVER_ENV, server)
+        command = [executable, "ref", args.file]
+        if args.rejected:
+            command += ["--rejected", args.rejected]
+        try:
+            return subprocess.run(command, env=env, check=False).returncode
+        except OSError as exc:
+            warning = f"fpt at {executable} did not run ({exc}), so it gave no ref."
+    error = _SaveError(
+        EXIT_VALIDATION,
+        warning
+        or f"fpt is not installed, or FINPLAN_FPT is off; `ref` needs fpt {_range_text(_FPT_REF_MIN)}",
+        "Pass the state inline as state_json, loaded with `jq -c . <state file>`, exactly "
+        "as it is on disk. Do not retry this command for the same file in this session.",
+        source="fpt",
+        error="fpt_unavailable",
+    )
+    sys.stderr.write(json.dumps(error.to_json(), ensure_ascii=False) + "\n")
+    return EXIT_VALIDATION
 
 
 def format_cents(cents: int) -> str:
@@ -2051,6 +2146,21 @@ def _build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     add_check_saved_arguments(p_check)
+
+    p_ref = subparsers.add_parser(
+        "ref",
+        help="print a state_ref for a state file through fpt, so the plan stays out of context",
+        description="Run `fpt ref FILE` against this plugin's server and print its "
+        "envelope: data.state_ref is a live ref for FILE's current content, to pass in "
+        "place of state_json. --rejected REF reports a ref a tool refused. Needs fpt "
+        f"{_range_text(_FPT_REF_MIN)}, signed in with `fpt auth login`; without it, exits 2 "
+        "with error fpt_unavailable.",
+        epilog=EXIT_CODES_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_ref.add_argument("file", help="the state file")
+    p_ref.add_argument("--rejected", default=None, metavar="REF", help="a ref a tool refused")
+    p_ref.set_defaults(func=_cmd_ref)
 
     p_fmt = subparsers.add_parser("fmt", help="format cents as dollars")
     p_fmt.add_argument(

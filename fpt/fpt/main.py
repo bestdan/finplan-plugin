@@ -2,7 +2,7 @@
 
 Each command registers itself through a function in :data:`COMMANDS`, which adds its
 subparser and sets ``func``; ``func`` takes the parsed arguments and returns an exit
-code. The commands are in :mod:`fpt.commands` and :mod:`fpt.skills`; with no command
+code. The commands are in :mod:`fpt.commands`, :mod:`fpt.refs` and :mod:`fpt.skills`; with no command
 given, fpt reports a validation error.
 
 ``--help`` and ``--version`` are the two outputs that are not JSON: help is for people,
@@ -22,6 +22,7 @@ from fpt.check import register_check
 from fpt.commands import register_check_saved, register_hash, register_save
 from fpt.exit_codes import EXIT_CODES_HELP, ExitCode
 from fpt.output import FptError, emit_error
+from fpt.refs import register_forget, register_ref, register_upload
 from fpt.skills import register_skills
 
 
@@ -51,6 +52,9 @@ COMMANDS: list[Callable[[Any], None]] = [
     register_check,
     register_skills,
     register_auth,
+    register_upload,
+    register_ref,
+    register_forget,
 ]
 
 

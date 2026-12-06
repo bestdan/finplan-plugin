@@ -1,7 +1,8 @@
 """The commands fpt runs: ``save`` and ``hash``, registered in :data:`fpt.main.COMMANDS`.
 
-``save`` is :mod:`fpt.save`'s, unchanged, so it prints the same envelope and save errors
-as the plugin's ``finplan.py save``. Usage errors differ: fpt reports them as JSON,
+``save`` is :mod:`fpt.save`'s, so it prints the same envelope and save errors as the
+plugin's ``finplan.py save``; fpt adds only that a verified save caches its result's
+``state_ref`` (:func:`fpt.refs.record_saved_ref`). Usage errors differ: fpt reports them as JSON,
 ``finplan.py`` as argparse's usage text. ``hash`` differs from ``finplan.py hash``, which prints
 the bare hash: here it is an envelope, like every fpt command.
 """
@@ -14,6 +15,7 @@ from typing import Any
 from fpt import save
 from fpt.exit_codes import EXIT_CODES_HELP, ExitCode
 from fpt.output import FptError, emit, envelope
+from fpt.refs import record_saved_ref
 
 
 def register_save(subparsers: Any) -> None:
@@ -26,6 +28,8 @@ def register_save(subparsers: Any) -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     save.add_save_arguments(parser, "fpt")
+    # A verified save caches the state_ref its result is stored under, for `fpt ref`.
+    parser.set_defaults(on_saved=record_saved_ref)
 
 
 def _cmd_hash(args: argparse.Namespace) -> int:

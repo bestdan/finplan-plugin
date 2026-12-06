@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 # The PyPI name `fpt` is a dead placeholder, so the distribution is longer; the command is `fpt`.
 name = "finplantools-fpt"
-version = "0.3.0"
+version = "0.4.0"
 description = "fpt: a thin local client for FinPlan that keeps state and bulk data out of the LLM"
 readme = "README.md"
 # 3.10, not the repo's 3.12: fpt installs into the user's own Python with `uv tool install`.

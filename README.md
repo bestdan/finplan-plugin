@@ -60,12 +60,14 @@ The sandbox also has to let commands write to `~/.cache/finplan`, where `finplan
 
 ### Optional: the `fpt` CLI
 
-`fpt` is FinPlan's standalone command-line client. The plugin does not need it: `scripts/finplan.py` carries its own copy of the save code. When `fpt` is installed at a version the plugin supports (this release supports `>= 0.3.0, < 0.4.0`), `/finplan:save-state` saves through it instead, so a fix that ships in `fpt` reaches you before a plugin release does. With an `fpt` outside that range, the plugin saves with its own copy and the save's warnings say how to bring the two back into step.
+`fpt` is FinPlan's standalone command-line client. The plugin does not need it: `scripts/finplan.py` carries its own copy of the save code. When `fpt` is installed at a version the plugin supports (this release supports `>= 0.3.0, < 0.5.0`), `/finplan:save-state` saves through it instead, so a fix that ships in `fpt` reaches you before a plugin release does. With an `fpt` outside that range, the plugin saves with its own copy and the save's warnings say how to bring the two back into step.
+
+With `fpt` 0.4.x (`>= 0.4.0, < 0.5.0`), signed in with `fpt auth login`, the commands that edit your plan also stop sending the whole plan to the server on every edit: `finplan.py ref` has `fpt` upload the state file once and hand Claude a short `state_ref` in its place, so the plan does not pass through Claude's context. Without it they send the plan inline, as before. `fpt forget <state file>` deletes the copies the server holds before they lapse on their own.
 
 `fpt` ships in this repository, in `fpt/`, with a `fpt-v<version>` tag for each release. Install it with [uv](https://docs.astral.sh/uv/):
 
 ```bash
-uv tool install "git+https://github.com/bestdan/finplan-plugin@fpt-v0.3.0#subdirectory=fpt"
+uv tool install "git+https://github.com/bestdan/finplan-plugin@fpt-v0.4.0#subdirectory=fpt"
 fpt --version
 ```
 
