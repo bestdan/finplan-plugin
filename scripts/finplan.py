@@ -55,6 +55,9 @@ _TRANSIENT_KEYS: tuple[str, ...] = (
     "changed",
     "migrated",
     "warnings",
+    # The handle manage_state stores the result under. A caller that sent a state_ref
+    # gets one on an inline full document too, beside the document's own keys.
+    "state_ref",
     # update_goal appends these three *after* _mutation_response has hashed the
     # document (state.py `for key in (...): response[key] = establishment[key]`), so
     # they are transport metadata that was never part of what the server hashed. The

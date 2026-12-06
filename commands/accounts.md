@@ -64,7 +64,7 @@ If `$ARGUMENTS` is `add`, walk the user through creating a new account:
 Then:
 
 1. Call `create_account(...)` with the collected parameters and `ownership_json={"ownership_type": "individual", "owner_ids": [<person_id>]}`
-2. Call `manage_state(action="update_account", state_json=<state>, account_json=<result["account"]>)`
+2. Call `manage_state(action="update_account", <state_json or state_ref: see Saving changes>, account_json=<result["account"]>)`
 3. Call `/finplan:save-state`
 4. Display the newly added account and updated totals
 
@@ -81,7 +81,7 @@ Display the current account details and ask what the user wants to update:
 
 To update, use `create_account(...)` with the full set of updated parameters, then:
 
-1. Call `manage_state(action="update_account", state_json=<state>, account_json=<updated_account>)`
+1. Call `manage_state(action="update_account", <state_json or state_ref: see Saving changes>, account_json=<updated_account>)`
 2. Call `/finplan:save-state`
 3. Confirm the changes
 
@@ -90,7 +90,7 @@ To update, use `create_account(...)` with the full set of updated parameters, th
 Every `manage_state` call in this command is one guarded edit:
 
 1. Before the call, run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/finplan.py check-saved <state file>` and, on `changed`, follow the skill's outside-edit steps before going on; then record the state file's hash: `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/finplan.py hash <state file>`, or reuse the `metadata.result_hash` the previous save printed.
-2. Call `manage_state`, passing the file's current state as `state_json` exactly as it is on disk: load it with `jq -c . <state file>` and pass that output unchanged. read-state's jq-only rule governs display and queries, not this. A retyped or trimmed `state_json` drops fields, and the save then refuses with a hash mismatch. Also pass `full_document: "download"`: a response that carries the whole document then arrives as a `urls.data` download that `/finplan:save-state` installs without the document entering your context. Delta responses are unchanged.
+2. Call `manage_state` with the file's current state. If the last save of this file in this session saved a response that carried a `state_ref`, and step 1 found the file unchanged since that save, pass that `state_ref` and no `state_json`: the server already holds exactly what the file holds, so the plan does not pass through your context. Otherwise pass `state_json` exactly as it is on disk: load it with `jq -c . <state file>` and pass that output unchanged. read-state's jq-only rule governs display and queries, not this. A retyped or trimmed `state_json` drops fields, and the save then refuses with a hash mismatch. If a call with `state_ref` fails with `state_ref_expired`, redo it with `state_json` loaded the same way. Also pass `full_document: "download"`: a response that carries the whole document then arrives as a `urls.data` download that `/finplan:save-state` installs without the document entering your context. Delta responses are unchanged.
 3. Call `/finplan:save-state` with no argument (its argument is a file path, not a hash). It passes the hash you recorded to `finplan.py save` as `--expect-hash` and writes the file through it. Never write the state file yourself.
 
 ## Important
