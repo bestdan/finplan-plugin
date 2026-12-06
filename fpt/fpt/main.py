@@ -18,6 +18,7 @@ from typing import Any, NoReturn
 
 from fpt import __version__
 from fpt.auth import register_auth
+from fpt.check import register_check
 from fpt.commands import register_check_saved, register_hash, register_save
 from fpt.exit_codes import EXIT_CODES_HELP, ExitCode
 from fpt.output import FptError, emit_error
@@ -47,6 +48,7 @@ COMMANDS: list[Callable[[Any], None]] = [
     register_save,
     register_hash,
     register_check_saved,
+    register_check,
     register_skills,
     register_auth,
 ]

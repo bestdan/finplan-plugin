@@ -1,0 +1,682 @@
+"""``fpt check``: an offline shape check of a state file against the cached state schema.
+
+The state file's own ``schema_fingerprint`` selects the JSON Schema. It is fetched once
+from ``GET /v1/schema/state/{fingerprint}`` and cached under the user cache directory,
+keyed by fingerprint: a fingerprint's schema never changes, so the cache never expires and
+a hit makes no request. The schema never reaches standard output. The state file is never
+sent anywhere; the schema GET is the only network call.
+
+This is a shape check, not validation: the server stays the final validator. Unknown keys
+are accepted, as the server accepts them. Errors use the member shape of the server's
+``POST /state`` 400 ``errors[]`` (``pointer``, ``detail``, ``type``, and where known
+``expected``, ``found``, ``account_id``, ``account_name``), so a fix made from either is
+the same fix. An error in a record that is not an account adds ``record_id`` and
+``record_pointer``, which the server's shape lacks. ``found`` is only ever the offending
+value, summarised when it is large.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import http.client
+import json
+import os
+import re
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, cast
+
+from jsonschema.exceptions import ValidationError
+from jsonschema.validators import validator_for
+
+from fpt.auth import server_origin
+from fpt.client import build_request
+from fpt.exit_codes import EXIT_CODES_HELP, ExitCode
+from fpt.output import FptError, emit, envelope
+from fpt.save import content_hash
+
+CACHE_ENV = "FPT_CACHE_DIR"
+DEFAULT_LIMIT = 20
+_TIMEOUT_SECONDS = 20
+_FINGERPRINT = re.compile(r"[0-9a-f]{16}")
+_CONTEXT_LINES = 2
+_LINE_CLIP = 120
+_VALUE_CLIP = 120
+_MIGRATE_HINT = (
+    "Run the migrate_state tool on the file to bring it to the current schema, then run "
+    "`fpt check` again. Do not edit schema_fingerprint by hand."
+)
+
+
+# --- schema cache -----------------------------------------------------------------------
+
+
+def cache_dir(env: Mapping[str, str] | None = None) -> Path:
+    """Where schemas are cached: ``FPT_CACHE_DIR``, else the user cache directory + ``fpt``."""
+    source = os.environ if env is None else env
+    override = source.get(CACHE_ENV, "").strip()
+    if override:
+        return Path(override).expanduser()
+    xdg = source.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        return Path(xdg) / "fpt"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "fpt"
+    if sys.platform == "win32":
+        base = source.get("LOCALAPPDATA", "").strip()
+        return (Path(base) if base else Path.home() / "AppData" / "Local") / "fpt" / "Cache"
+    return Path.home() / ".cache" / "fpt"
+
+
+def _cache_path(fingerprint: str) -> Path:
+    return cache_dir() / "schemas" / f"{fingerprint}.json"
+
+
+def _usable(body: Any) -> bool:
+    return isinstance(body, dict) and isinstance(body.get("json_schema"), dict)  # pyright: ignore[reportUnknownMemberType]
+
+
+def _read_cache(fingerprint: str) -> dict[str, Any] | None:
+    try:
+        body = json.loads(_cache_path(fingerprint).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return body if _usable(body) else None
+
+
+def _write_cache(fingerprint: str, body: dict[str, Any]) -> None:
+    """Write the cache entry atomically; a failure only costs the next run a fetch."""
+    path = _cache_path(fingerprint)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temp_name = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".json")
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                json.dump(body, handle)
+            os.replace(temp_name, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(temp_name)
+            raise
+    except OSError:
+        return
+
+
+def _open(request: urllib.request.Request) -> Any:
+    """The one place a request is sent, so tests can replace it."""
+    return urllib.request.urlopen(request, timeout=_TIMEOUT_SECONDS)  # noqa: S310
+
+
+def _unknown_fingerprint(source: str, message: str, hint: str) -> FptError:
+    return FptError(
+        ExitCode.VALIDATION,
+        message,
+        hint,
+        pointer="/schema_fingerprint",
+        source=source,
+        error="unknown_schema_fingerprint",
+    )
+
+
+def _fetch_schema(fingerprint: str, source: str) -> dict[str, Any]:
+    """GET the schema response for ``fingerprint``; raise :class:`FptError` on failure."""
+    origin = server_origin()
+    request = build_request(
+        f"{origin}/v1/schema/state/{fingerprint}", headers={"Accept": "application/json"}
+    )
+    try:
+        with _open(request) as response:
+            raw = response.read()
+    except urllib.error.HTTPError as exc:
+        detail: dict[str, Any] = {}
+        with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
+            parsed = json.loads(exc.read())
+            if isinstance(parsed, dict):
+                detail = parsed  # pyright: ignore[reportUnknownVariableType]
+        if exc.code == 404:
+            raise _unknown_fingerprint(
+                source,
+                str(detail.get("message") or f"No schema is known for fingerprint {fingerprint}."),
+                str(detail.get("hint") or _MIGRATE_HINT),
+            ) from exc
+        if exc.code == 429:
+            retry = exc.headers.get("Retry-After") if exc.headers else None
+            wait = f"{retry} seconds" if retry else "a few seconds"
+            raise FptError(
+                ExitCode.SERVER,
+                f"{origin} rate-limited the schema request (429).",
+                f"Wait {wait} and run `fpt check` again; later runs use the cached schema.",
+                source=origin,
+                error="rate_limited",
+            ) from exc
+        raise FptError(
+            ExitCode.SERVER,
+            f"{origin} answered the schema request with HTTP {exc.code}: "
+            f"{detail.get('message') or exc.reason}",
+            "Retry later. The state file was not checked.",
+            source=origin,
+        ) from exc
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+        # http.client.HTTPException is not an OSError: a body cut off mid-read
+        # (IncompleteRead) or a malformed FPT_SERVER_URL (InvalidURL) raises it.
+        raise FptError(
+            ExitCode.NETWORK,
+            f"cannot reach {origin} for the state schema: {getattr(exc, 'reason', exc)}",
+            "Check the network and FPT_SERVER_URL, then retry. A schema already fetched for "
+            "this fingerprint is cached and needs no network.",
+            source=origin,
+        ) from exc
+    try:
+        body = json.loads(raw)
+    except ValueError as exc:
+        raise FptError(
+            ExitCode.SERVER,
+            f"{origin} sent a schema response that is not JSON.",
+            "Retry later.",
+            source=origin,
+        ) from exc
+    if not _usable(body):
+        raise FptError(
+            ExitCode.SERVER,
+            f"{origin} sent a schema response with no json_schema.",
+            "Retry later.",
+            source=origin,
+        )
+    return body  # pyright: ignore[reportUnknownVariableType]
+
+
+def load_schema(fingerprint: str, source: str) -> tuple[dict[str, Any], str]:
+    """The schema response for ``fingerprint`` and where it came from (``cache``/``server``)."""
+    if not _FINGERPRINT.fullmatch(fingerprint):
+        raise _unknown_fingerprint(
+            source,
+            f"schema_fingerprint {fingerprint[:40]!r} is not a schema fingerprint "
+            "(16 lowercase hex characters).",
+            _MIGRATE_HINT,
+        )
+    cached = _read_cache(fingerprint)
+    if cached is not None:
+        return cached, "cache"
+    body = _fetch_schema(fingerprint, source)
+    _write_cache(fingerprint, body)
+    return body, "server"
+
+
+# --- value summaries --------------------------------------------------------------------
+
+
+def _clip(text: str, limit: int = _VALUE_CLIP) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def summarize(value: Any) -> Any:
+    """``value`` as it may be printed: scalars (strings clipped) as-is, containers as a shape."""
+    if isinstance(value, str):
+        return _clip(value)
+    if isinstance(value, dict):
+        keys = [str(key) for key in value]  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+        return {"type": "object", "keys": keys[:10], "key_count": len(keys)}
+    if isinstance(value, list):
+        return {"type": "array", "length": len(value)}  # pyright: ignore[reportUnknownArgumentType]
+    return value
+
+
+def _json_type(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    return "object"
+
+
+def pointer_of(path: list[Any]) -> str:
+    """An RFC 6901 JSON Pointer for ``path``."""
+    return "".join("/" + str(part).replace("~", "~0").replace("/", "~1") for part in path)
+
+
+# --- schema errors ----------------------------------------------------------------------
+
+_MISSING: Any = object()
+
+
+@dataclass
+class Problem:
+    """One shape problem, before it is shaped for output."""
+
+    path: list[Any]
+    validator: str
+    expected: Any = None
+    found: Any = _MISSING
+    allowed: list[Any] | None = None
+
+
+def _rule(error: ValidationError) -> Any:
+    """The keyword's value in the schema (jsonschema types it ``Any | Unset``)."""
+    return cast("Any", error.validator_value)
+
+
+def _consts(error: ValidationError) -> list[Any]:
+    if error.validator == "const":
+        return [_rule(error)]
+    return list(_rule(error))
+
+
+def _union_types(branches: list[list[ValidationError]]) -> list[str]:
+    types: list[str] = []
+    for errors in branches:
+        value = _rule(errors[0])
+        names: list[Any] = list(cast("list[Any]", value)) if isinstance(value, list) else [value]
+        for name in names:
+            if str(name) not in types:
+                types.append(str(name))
+    return types
+
+
+def _expand_choice(error: ValidationError) -> list[Problem]:
+    """Reduce an ``anyOf``/``oneOf`` failure to the branch error an author can act on."""
+    base = len(error.absolute_path)
+    by_branch: dict[Any, list[ValidationError]] = {}
+    for sub in error.context or []:
+        by_branch.setdefault(sub.relative_schema_path[0], []).append(sub)
+    branches = list(by_branch.values())
+
+    def depth(sub: ValidationError) -> int:
+        return len(sub.absolute_path) - base
+
+    # Optional[int] given a string: every branch is one type error on the value itself.
+    if all(len(b) == 1 and b[0].validator == "type" and depth(b[0]) == 0 for b in branches):
+        return [
+            Problem(
+                list(error.absolute_path),
+                "type",
+                expected=_union_types(branches),
+                found=error.instance,
+            )
+        ]
+
+    def disc(sub: ValidationError) -> bool:
+        return sub.validator in ("const", "enum") and depth(sub) >= 1
+
+    # A discriminated union with an unknown tag: every branch rejects the tag.
+    tag_paths: list[set[tuple[Any, ...]]] = [
+        {tuple(s.absolute_path) for s in b if disc(s)} for b in branches
+    ]
+    shared: set[tuple[Any, ...]] = set(tag_paths[0]) if tag_paths else set()
+    for paths in tag_paths[1:]:
+        shared &= paths
+    if len(branches) > 1 and shared:
+        tag: tuple[Any, ...] = sorted(shared, key=len)[0]
+        allowed: list[Any] = []
+        for b in branches:
+            for sub in b:
+                if disc(sub) and tuple(sub.absolute_path) == tag:
+                    allowed.extend(v for v in _consts(sub) if v not in allowed)
+        found = next(s.instance for b in branches for s in b if tuple(s.absolute_path) == tag)
+        return [Problem(list(tag), "enum", allowed=allowed, found=found)]
+
+    # Otherwise drop the branches that visibly do not apply: wrong tag, wrong top-level type.
+    def inapplicable(b: list[ValidationError]) -> bool:
+        return any(disc(s) for s in b) or all(s.validator == "type" and depth(s) == 0 for s in b)
+
+    candidates = [b for b in branches if not inapplicable(b)] or branches
+    best = min(candidates, key=len)
+    problems: list[Problem] = []
+    for sub in best:
+        problems.extend(_expand(sub))
+    return problems
+
+
+def _expand(error: ValidationError) -> list[Problem]:
+    """The actionable problems behind one jsonschema error."""
+    path = list(error.absolute_path)
+    validator = str(error.validator)
+    if validator in ("anyOf", "oneOf") and error.context:
+        return _expand_choice(error)
+    if validator == "required":
+        instance: Any = error.instance
+        names: list[str] = list(_rule(error))
+        return [
+            Problem([*path, name], "required", expected=name)
+            for name in names
+            if isinstance(instance, dict) and name not in instance
+        ]
+    if validator == "enum":
+        return [Problem(path, "enum", allowed=list(_rule(error)), found=error.instance)]
+    if validator == "const":
+        return [Problem(path, "const", allowed=[_rule(error)], found=error.instance)]
+    return [Problem(path, validator, expected=_rule(error), found=error.instance)]
+
+
+def _record(document: Any, path: list[Any]) -> dict[str, Any]:
+    """Identity of the record the error sits in: its account, and the nearest record with an id."""
+    out: dict[str, Any] = {}
+    node = document
+    nodes: list[tuple[int, Any]] = [(0, node)]
+    for depth, key in enumerate(path, start=1):
+        try:
+            node = node[key]
+        except (KeyError, IndexError, TypeError):
+            break
+        nodes.append((depth, node))
+    nearest: tuple[int, dict[str, Any]] | None = None
+    for depth, node in nodes:
+        if not isinstance(node, dict) or depth < 1:
+            continue
+        record = cast("dict[str, Any]", node)
+        if depth == 2 and path[0] == "accounts":
+            # Accounts identify themselves by account_id; older shapes used id.
+            identity = record.get("account_id", record.get("id"))
+            if isinstance(identity, (str, int)):
+                out["account_id"] = identity
+            if isinstance(record.get("name"), str):
+                out["account_name"] = record["name"]
+        elif isinstance(record.get("id"), (str, int)):
+            nearest = (depth, record)
+    if nearest is not None:
+        depth, record = nearest
+        out["record_id"] = record["id"]
+        out["record_pointer"] = pointer_of(path[:depth])
+    return out
+
+
+def _detail(problem: Problem) -> str:
+    where = pointer_of(problem.path) or "the document"
+    if problem.validator == "required":
+        return f"Missing required property {problem.expected!r} at {where}."
+    found = (
+        f" Found {json.dumps(summarize(problem.found), ensure_ascii=False)}."
+        if problem.found is not _MISSING
+        else ""
+    )
+    if problem.allowed is not None:
+        allowed = _clip(json.dumps(problem.allowed, ensure_ascii=False), 400)
+        return f"{where} must be one of {allowed}.{found}"
+    if problem.validator == "type":
+        expected: Any = problem.expected
+        wanted = (
+            " or ".join(str(name) for name in cast("list[Any]", expected))
+            if isinstance(expected, list)
+            else expected
+        )
+        return f"{where} must be of type {wanted}.{found}"
+    rule = _clip(json.dumps(problem.expected, ensure_ascii=False), 200)
+    return f"{where} fails the schema's {problem.validator} rule ({rule}).{found}"
+
+
+def schema_errors(document: Any, schema: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every shape problem in ``document``, as ``errors[]`` items sorted by pointer.
+
+    List indexes in a pointer sort in numeric order, so ``/accounts/2`` precedes ``/accounts/10``.
+    """
+    validator = validator_for(schema)(schema)
+    keyed: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for error in validator.iter_errors(document):
+        for problem in _expand(error):
+            pointer = pointer_of(problem.path)
+            item: dict[str, Any] = {
+                "pointer": pointer,
+                "detail": _detail(problem),
+                "type": problem.validator,
+            }
+            expected = problem.allowed if problem.allowed is not None else problem.expected
+            if expected is not None:
+                item["expected"] = expected
+            if problem.found is not _MISSING:
+                item["found"] = summarize(problem.found)
+            item.update(_record(document, problem.path))
+            key = (pointer, problem.validator, item["detail"])
+            if key not in seen:
+                seen.add(key)
+                keyed.append(((_path_key(problem.path), problem.validator, item["detail"]), item))
+    keyed.sort(key=lambda pair: pair[0])
+    return [item for _, item in keyed]
+
+
+def _path_key(path: list[Any]) -> tuple[tuple[int, Any], ...]:
+    """Sort key for a path: list indexes compare as numbers, so /accounts/2 precedes /accounts/10."""
+    return tuple((0, part) if isinstance(part, int) else (1, str(part)) for part in path)
+
+
+# --- JSON syntax ------------------------------------------------------------------------
+
+
+def _clip_line(line: str, column: int | None) -> str:
+    if len(line) <= _LINE_CLIP:
+        return line
+    start = max(0, (column or 1) - 1 - _LINE_CLIP // 2)
+    piece = line[start : start + _LINE_CLIP]
+    return ("…" if start else "") + piece + ("…" if start + _LINE_CLIP < len(line) else "")
+
+
+def _json_error(path: str, text: str, exc: json.JSONDecodeError) -> FptError:
+    # Split on "\n" alone, as json counts lines: splitlines() also breaks on U+2028,
+    # U+2029 and U+0085, which a state file written with ensure_ascii=False can hold
+    # inside a string.
+    lines = [line.rstrip("\r") for line in text.split("\n")]
+    first = max(1, exc.lineno - _CONTEXT_LINES)
+    last = min(len(lines), exc.lineno + _CONTEXT_LINES)
+    context = [
+        {
+            "line": number,
+            "text": _clip_line(lines[number - 1], exc.colno if number == exc.lineno else None),
+            "error": number == exc.lineno,
+        }
+        for number in range(first, last + 1)
+    ]
+    return FptError(
+        ExitCode.VALIDATION,
+        f"{path} is not valid JSON: {exc.msg} at line {exc.lineno}, column {exc.colno}.",
+        "Fix the JSON syntax at that line (the context shows the lines around it), then run "
+        "`fpt check` again. Do not rewrite the whole file.",
+        source=path,
+        error="invalid_json",
+        details={"line": exc.lineno, "column": exc.colno, "context": context},
+    )
+
+
+# --- the command ------------------------------------------------------------------------
+
+
+def _read(path: str) -> bytes:
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError as exc:
+        raise FptError(
+            ExitCode.LOCAL_IO,
+            f"cannot read {path!r}: {exc}",
+            f"Check that {path!r} exists and is readable.",
+            source="arguments",
+        ) from exc
+
+
+_CURSOR_TAG_LENGTH = 12
+
+
+def _cursor(offset: int, digest: str) -> str:
+    """A next_cursor: the offset, tied to the file's hash so a changed file cannot reuse it."""
+    return f"{offset}.{digest[-_CURSOR_TAG_LENGTH:]}"
+
+
+def _offset(args: argparse.Namespace) -> tuple[int, str | None]:
+    """The page offset and file tag a --cursor carries; (0, None) without one."""
+    if args.limit < 1:
+        raise FptError(
+            ExitCode.VALIDATION,
+            "--limit must be at least 1.",
+            "Pass --limit 1 or more.",
+            source="arguments",
+        )
+    if not args.cursor:
+        return 0, None
+    number, dot, tag = str(args.cursor).partition(".")
+    if dot and number.isascii() and number.isdigit() and len(tag) == _CURSOR_TAG_LENGTH:
+        return int(number), tag
+    raise FptError(
+        ExitCode.VALIDATION,
+        f"--cursor {args.cursor!r} is not a cursor.",
+        "Pass the next_cursor value from the previous `fpt check` output unchanged.",
+        source="arguments",
+    )
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    path: str = args.file
+    offset, tag = _offset(args)
+    raw = _read(path)
+    digest = content_hash(raw)
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise FptError(
+            ExitCode.VALIDATION,
+            f"{path} is not UTF-8 text: {exc.reason} at byte {exc.start}.",
+            "A state file is UTF-8 JSON. Re-export it rather than editing the bytes.",
+            source=path,
+            error="invalid_json",
+        ) from exc
+    try:
+        document: Any = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise _json_error(path, text, exc) from exc
+
+    fingerprint: Any = (
+        cast("dict[str, Any]", document).get("schema_fingerprint")
+        if isinstance(document, dict)
+        else None
+    )
+    if not isinstance(fingerprint, str) or not fingerprint:
+        raise FptError(
+            ExitCode.VALIDATION,
+            f"{path} has no string schema_fingerprint, so there is no schema to check it against."
+            if isinstance(document, dict)
+            else f"{path} holds a JSON {_json_type(document)}, not a state document (an object).",
+            _MIGRATE_HINT,
+            pointer="/schema_fingerprint",
+            source=path,
+            error="missing_schema_fingerprint",
+            details={"input_hash": digest},
+        )
+
+    body, origin = load_schema(fingerprint, path)
+    current = bool(body.get("current"))
+    superseded_by = body.get("superseded_by")
+    schema_info: dict[str, Any] = {
+        "fingerprint": fingerprint,
+        "current": current,
+        "source": origin,
+    }
+    warnings: list[str] = []
+    next_action: str | None = None
+    if not current:
+        schema_info["superseded_by"] = superseded_by
+        newer = f" to {superseded_by}" if superseded_by else ""
+        warnings.append(
+            f"{path} is on an outdated schema ({fingerprint}); it was checked against that "
+            f"schema, not the current one. Refresh it{newer} with the migrate_state tool."
+        )
+        next_action = "Fix any errors, then refresh the file with the migrate_state tool."
+    elif origin == "cache":
+        schema_info["note"] = "current as of when the schema was cached"
+
+    errors = schema_errors(document, body["json_schema"])
+    if not errors:
+        return emit(
+            envelope(
+                {"path": path, "valid": True, "errors": [], "schema": schema_info},
+                input_hash=digest,
+                schema_fingerprint=fingerprint,
+                next_action=None if current else "Refresh the file with the migrate_state tool.",
+                warnings=warnings,
+            )
+        )
+
+    count = len(errors)
+    if tag is not None and tag != digest[-_CURSOR_TAG_LENGTH:]:
+        # The offset counts into the error list of the file the cursor came from. Once
+        # the file changes, that list shifts, and the offset would silently skip errors.
+        raise FptError(
+            ExitCode.VALIDATION,
+            f"{path} changed since that --cursor was issued.",
+            f"Run `fpt check {path}` again without --cursor.",
+            source="arguments",
+            details={"input_hash": digest},
+        )
+    if offset >= count:
+        raise FptError(
+            ExitCode.VALIDATION,
+            f"--cursor {args.cursor} is past the end: {path} now has {count} "
+            f"problem{'s' if count != 1 else ''}.",
+            f"Run `fpt check {path}` again without --cursor.",
+            source="arguments",
+            details={"total": count, "input_hash": digest},
+        )
+    page = errors[offset : offset + args.limit]
+    more = offset + args.limit < count
+    next_cursor = _cursor(offset + args.limit, digest) if more else None
+    continue_with = (
+        f"fpt check {path} --limit {args.limit} --cursor {next_cursor}" if more else None
+    )
+    follow = f"Fix the errors, then run `fpt check {path}` again."
+    raise FptError(
+        ExitCode.VALIDATION,
+        f"{path} does not match the state schema: {count} problem{'s' if count != 1 else ''}.",
+        "Fix each error at its pointer: `expected` says what is allowed and `found` what the "
+        "file holds. Edit only those values. The server still validates the file on upload."
+        + (f" More errors remain; page with `{continue_with}`." if continue_with else ""),
+        source=path,
+        error="invalid_state_shape",
+        details={
+            "errors": page,
+            "total": count,
+            "truncated": more,
+            "next_cursor": next_cursor,
+            "next_action": continue_with or next_action or follow,
+            "schema": schema_info,
+            "schema_fingerprint": fingerprint,
+            "input_hash": digest,
+            "warnings": warnings,
+        },
+    )
+
+
+def register_check(subparsers: Any) -> None:
+    """Add ``fpt check``."""
+    parser = subparsers.add_parser(
+        "check",
+        help="check a state file's shape offline against the cached state schema",
+        description="Check FILE's shape against the state schema its schema_fingerprint "
+        "names. The schema is fetched once from the server and cached; the file is never "
+        "sent anywhere, and the server stays the final validator. A valid file prints "
+        "data.valid; an invalid one exits 2 with errors[] (pointer, detail, type, "
+        "expected, found, and where known account_id, account_name, record_id, "
+        "record_pointer) on standard error, sorted by pointer with list indexes in numeric "
+        "order, and paged by --limit and "
+        "--cursor.",
+        epilog=EXIT_CODES_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("file", help="the state file to check")
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=DEFAULT_LIMIT,
+        help=f"most errors to print (default {DEFAULT_LIMIT})",
+    )
+    parser.add_argument("--cursor", help="the next_cursor of a previous run, to see more errors")
+    parser.set_defaults(func=_cmd_check)

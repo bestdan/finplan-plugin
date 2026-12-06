@@ -13,9 +13,11 @@ requires-python = ">=3.10"
 license = { text = "MIT" }
 # fpt holds no financial logic and never imports finplan_core or finplan_mcp; HTTP is
 # stdlib urllib. keyring stores the sign-in key in the OS keychain (`fpt auth`);
-# jsonschema arrives with the task that needs it. keyring holds the user's key, so its next
-# major version is taken on purpose, after review, not by whatever installs fpt next.
-dependencies = ["keyring>=25,<26"]
+# jsonschema backs `fpt check`'s offline shape check. keyring holds the user's key, so its
+# next major version is taken on purpose, after review, not by whatever installs fpt next.
+# jsonschema is capped too: fpt imports it at startup, and a released fpt tag cannot be
+# patched, so a breaking major version would stop every command on a fresh install.
+dependencies = ["keyring>=25,<26", "jsonschema>=4.18,<5"]
 
 [project.scripts]
 fpt = "fpt.main:main"
