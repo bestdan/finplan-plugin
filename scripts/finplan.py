@@ -9,7 +9,7 @@ algorithms the plugin previously encoded as English prose (and re-derived on eve
 run). ``save`` and ``hash`` are a generated copy of the fpt CLI's save module
 (``packages/fpt/fpt/save.py``), so ``finplan.py save`` and ``fpt save`` behave the
 same, and ``save`` runs through fpt itself when a supported version is installed;
-``inject`` and ``fmt`` are the plugin's own.
+``inject``, ``fmt`` and ``projection-input`` are the plugin's own.
 
 * ``inject`` — embed raw data files into placeholder tokens in an HTML file.
 * ``save``   — merge a ``manage_state`` response (an update, a removal, or a full
@@ -25,6 +25,9 @@ same, and ``save`` runs through fpt itself when a supported version is installed
                ``*_dollars`` siblings for every ``*_cents`` leaf in a JSON doc.
 * ``workdir`` — create the private directory for plan data on its way to disk
                (responses, downloads) and print its path.
+* ``projection-input`` — project a state document down to the slice a
+               ``run_projection`` call needs, so the full document never enters
+               model context.
 """
 
 from __future__ import annotations
@@ -1765,6 +1768,38 @@ CHECK_SAVED_DESCRIPTION = (
 
 # <<< END fpt.save
 
+# After the generated block, so scripts/sync_fpt_save.py never rewrites it.
+import calendar  # noqa: E402
+from datetime import date, datetime  # noqa: E402
+
+# Account types a whole-plan projection does not project: a liability is a debt and
+# real estate is not an investable balance (`project_plan` reports both under
+# `skipped_accounts`). The same seven types live in four places; keep them in sync:
+#   - finplan_core's AccountCategory.REAL_ESTATE and AccountCategory.LIABILITY
+#     (packages/finplan_core/finplan_core/accounts/categories.py);
+#   - this set;
+#   - the `net-worth` rollup in packages/plugin/commands/read-state.md;
+#   - the `projected` def in that file's projection-input jq reference.
+# A new liability AccountType added to core must be added to the other three, or its
+# balance is handed to `run_projection` as if it were an asset that compounds.
+# tests/test_plugin_non_projected_accounts.py checks the copies against core.
+_NON_PROJECTED_ACCOUNT_TYPES: frozenset[str] = frozenset(
+    {
+        "real_estate",
+        "mortgage",
+        "credit_card",
+        "student_loan",
+        "auto_loan",
+        "personal_loan",
+        "other_loan",
+    }
+)
+
+# `run_projection`'s own default horizon, used when nothing dates the projection —
+# neither a linked goal's target_date nor --horizon-months. Matches the default
+# documented for `project_plan` in skills/finplan/packages/projection.md.
+_DEFAULT_HORIZON_MONTHS = 360
+
 # The plugin's own MCP config names the server whose downloads --from-url accepts.
 _mcp_config = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, ".mcp.json")
 
@@ -2101,6 +2136,430 @@ def _cmd_workdir(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _parse_iso_day(value: Any) -> date | None:
+    """Parse an ISO ``YYYY-MM-DD`` day (or the date half of a timestamp), else None.
+
+    ``strptime``, not ``date.fromisoformat``: 3.11 widened what that accepts
+    (``20261021``, ``2026-W43-1``), so one state file would read differently on the
+    3.9 this script also runs on.
+    """
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.strptime(value[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def _parse_cli_day(value: str) -> date | None:
+    """Parse a command-line day that must be exactly ``YYYY-MM-DD``, else None.
+
+    Stricter than ``_parse_iso_day``, which reads the date half of a stored timestamp:
+    a typed ``--as-of 2026-10-21-bad`` is an error, not 2026-10-21. ``strptime`` with
+    a length check, not ``date.fromisoformat``, because 3.11 widened what that accepts
+    (``20261021``, ``2026-W43-1``) and the script also runs on 3.9.
+    """
+    if len(value) != 10:
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def whole_months_between(start: date, end: date) -> int:
+    """Whole calendar months from ``start`` to ``end``; negative when ``end`` is earlier.
+
+    A partial final month does not count, so the result is the number of complete
+    months a projection can still run.
+
+    ``end`` on the last day of its month completes the month even when that day
+    number is lower than ``start``'s, because the day ``start`` names does not exist
+    there: the 31st of January reaches a whole month on the 28th of February, and
+    three whole months on the 30th of April. Comparing the day numbers alone would
+    call both of those a month short — and the 31st of March to the 30th of April
+    zero months, a whole month read as none.
+    """
+    months = (end.year - start.year) * 12 + (end.month - start.month)
+    last_day_of_end_month = calendar.monthrange(end.year, end.month)[1]
+    if end.day < start.day and end.day != last_day_of_end_month:
+        months -= 1
+    return months
+
+
+def _is_cents(value: Any) -> bool:
+    """True for an integer number of cents. ``bool`` is an ``int`` and is not one."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def contribution_pin_cents(account: dict[str, Any], as_of: date) -> tuple[int | None, str | None]:
+    """The account's constant monthly contribution pin, and a caveat when flattened.
+
+    Reads both pin forms the way ``Account.contribution_pin_base_cents`` does — the
+    scalar ``monthly_contribution_cents``, else a ``contribution_schedule``'s base
+    ``monthly_amount_cents`` — so a scheduled pin is not silently read as zero.
+
+    An absent pin is ``0``: the account contributes nothing. A pin that is *present*
+    but not an integer number of cents (``5000.0``) returns ``None`` for the caller
+    to refuse, rather than the ``0`` that would quietly project no contribution at
+    all — the same shape ``balance_cents`` already refuses.
+
+    A schedule whose ``end_date`` has passed contributes ``0``, not its base amount:
+    the pin stopped, and reporting the base would hand ``run_projection`` a monthly
+    contribution the household is no longer making for every month of the horizon.
+
+    The caveat is for a schedule a constant figure cannot say — one with a window, an
+    ``annual_growth_rate``, or a ``real_terms`` frame. A bare schedule is numerically
+    identical to the scalar pin of the same amount (``ContributionSchedule``'s own
+    docstring says so), so it earns no caveat: warning on every pinned account would
+    leave the genuinely lossy ones indistinguishable.
+    """
+    scalar = account.get("monthly_contribution_cents")
+    if scalar is not None:
+        return (scalar, None) if _is_cents(scalar) else (None, None)
+    schedule = account.get("contribution_schedule")
+    if schedule is None:
+        return 0, None
+    if not isinstance(schedule, dict):
+        return None, None
+
+    base = schedule.get("monthly_amount_cents")
+    if base is not None and not _is_cents(base):
+        return None, None
+    if not _is_cents(base):
+        return 0, None
+
+    end_date = _parse_iso_day(schedule.get("end_date"))
+    start_date = _parse_iso_day(schedule.get("start_date"))
+    # `ContributionSchedule` requires end_date after start_date, so a window the other
+    # way round cannot have come from the engine. It also cannot pay anything, and
+    # which bound was mistyped is unknowable — projecting the base for the whole
+    # horizon would be the one reading that is certainly wrong.
+    if start_date is not None and end_date is not None and end_date <= start_date:
+        return None, (
+            f"contribution_schedule starts {start_date.isoformat()} and ends "
+            f"{end_date.isoformat()}, so its window is empty and it can never pay"
+        )
+    # A readable end_date that has passed settles it, whatever the start_date says.
+    if end_date is not None and end_date < as_of:
+        return 0, (
+            f"contribution_schedule ended {end_date.isoformat()}, before the projection "
+            "starts, so it contributes nothing; its base monthly_amount_cents is not "
+            "the amount to project"
+        )
+    # A date that is set but unreadable is a data problem, as an unreadable goal
+    # target_date is: say so, while projecting the base for the whole horizon.
+    unreadable = [
+        f"{name} {schedule.get(name)!r}"
+        for name, parsed in (("start_date", start_date), ("end_date", end_date))
+        if schedule.get(name) is not None and parsed is None
+    ]
+    if len(unreadable) > 0:
+        return base, (
+            f"contribution_schedule {' and '.join(unreadable)} is not an ISO date "
+            "(YYYY-MM-DD), so that bound was ignored and the base monthly_amount_cents "
+            "is projected for the whole horizon"
+        )
+
+    growth = schedule.get("annual_growth_rate") or 0
+    window = [
+        f"{name} {value.isoformat()}"
+        for name, value in (("starts", start_date), ("ends", end_date))
+        if value is not None
+    ]
+    lossy = window or growth or schedule.get("real_terms")
+    if not lossy:
+        return base, None
+    detail = f" (it {' and '.join(window)})" if window else ""
+    return base, (
+        f"contribution_schedule flattened to its base monthly_amount_cents{detail}; its "
+        "window, annual_growth_rate and real_terms frame cannot be expressed as a "
+        "constant monthly_contribution_cents — use project_plan, or build a "
+        "contribution_timeline, for the time-varying pin"
+    )
+
+
+def _horizon_for(
+    account: dict[str, Any],
+    goals_by_id: dict[str, dict[str, Any]],
+    as_of: date,
+    option_months: int | None,
+) -> tuple[int, str, str | None]:
+    """Resolve one account's ``time_horizon_months``, its basis, and any warning.
+
+    A linked goal's ``target_date`` dates the projection; ``--horizon-months`` is
+    next, then ``run_projection``'s own default. A target date on or before ``as_of``
+    cannot date anything, so it falls back with a warning rather than handing
+    ``run_projection`` a zero or negative horizon. A target still ahead but less
+    than one whole month away projects one month, with a warning saying so: the
+    goal is real and imminent, and the long fallback horizon would misdate it.
+    """
+    goal_id = account.get("goal_id")
+    fallback = option_months if option_months is not None else _DEFAULT_HORIZON_MONTHS
+    fallback_basis = "option" if option_months is not None else "default"
+    if not isinstance(goal_id, str):
+        return fallback, fallback_basis, None
+    # Indexed, not `.get`-ed: the caller refuses a slice with a dangling goal_id before
+    # reaching here, so a miss is a bug and should raise rather than quietly default.
+    raw_target = goals_by_id[goal_id].get("target_date")
+    target = _parse_iso_day(raw_target)
+    if target is None:
+        # An absent target_date is an undated goal, which the fallback is for. A target
+        # that is *set* and unreadable is a data problem, and every other degenerate
+        # horizon here says so rather than leaving the fallback looking deliberate.
+        if raw_target is None:
+            return fallback, fallback_basis, None
+        return (
+            fallback,
+            fallback_basis,
+            f"goal {goal_id} target_date {raw_target!r} is not an ISO date (YYYY-MM-DD), "
+            f"so it cannot date the projection; used the {fallback_basis} horizon of "
+            f"{fallback} months instead",
+        )
+    months = whole_months_between(as_of, target)
+    if months < 1 and target > as_of:
+        return (
+            1,
+            "goal_target_date",
+            f"goal {goal_id} target_date {target.isoformat()} is under a month away, "
+            "so the projection runs one month",
+        )
+    if months < 1:
+        return (
+            fallback,
+            fallback_basis,
+            f"goal {goal_id} target_date {target.isoformat()} is not in the future, so it "
+            f"cannot date the projection; used the {fallback_basis} horizon of "
+            f"{fallback} months instead",
+        )
+    return months, "goal_target_date", None
+
+
+def _cmd_projection_input(args: argparse.Namespace) -> int:
+    """Project a state document down to the slice a ``run_projection`` call needs.
+
+    Emits one entry per projectable account, each carrying a ``run_projection`` object
+    whose keys are exactly that tool's state-derived parameters —
+    ``initial_balance_cents``, ``monthly_contribution_cents`` and
+    ``time_horizon_months`` — plus the identifying and allocation fields an agent needs
+    to pick the return assumptions the state does not hold. Real-estate and liability
+    accounts are reported under ``skipped_accounts``, as ``project_plan`` reports them.
+
+    A dangling ``goal_id`` — an account earmarked to a goal the document does not
+    contain — is refused rather than emitted, so a partial extract never passes for a
+    whole one. Nothing is written to stdout in that case.
+    """
+    try:
+        raw = _read_text(args.state)
+    except OSError as exc:
+        print(f"error: cannot read state file {args.state!r}: {exc}", file=sys.stderr)
+        return EXIT_LOCAL_IO
+    try:
+        parsed: Any = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        print(f"error: state file {args.state!r} is not valid JSON: {exc}", file=sys.stderr)
+        return EXIT_VALIDATION
+    if not isinstance(parsed, dict):
+        print(f"error: state file {args.state!r} is not a JSON object", file=sys.stderr)
+        return EXIT_VALIDATION
+    document: dict[str, Any] = parsed
+
+    if args.goal is not None and len(args.account) > 0:
+        print("error: pass either --goal or --account, not both", file=sys.stderr)
+        return EXIT_VALIDATION
+
+    as_of = date.today() if args.as_of is None else _parse_cli_day(args.as_of)
+    if as_of is None:
+        print(f"error: --as-of {args.as_of!r} is not an ISO date (YYYY-MM-DD)", file=sys.stderr)
+        return EXIT_VALIDATION
+
+    if args.horizon_months is not None and args.horizon_months < 1:
+        print(
+            f"error: --horizon-months {args.horizon_months} is not a projectable horizon; "
+            "run_projection needs at least one month",
+            file=sys.stderr,
+        )
+        return EXIT_VALIDATION
+
+    raw_accounts = document.get("accounts")
+    raw_goals = document.get("goals")
+    # An absent section is an empty one — a document with no goals is ordinary. A
+    # section that is present but not a list is unreadable, and treating it as empty
+    # would hand back "nothing to project" for a document nothing could be read from.
+    for name, raw in (("accounts", raw_accounts), ("goals", raw_goals)):
+        if raw is not None and not isinstance(raw, list):
+            print(
+                f"error: state file {args.state!r} has a {name!r} section that is not a "
+                "list, so it cannot be read",
+                file=sys.stderr,
+            )
+            return EXIT_VALIDATION
+    accounts: list[dict[str, Any]] = [
+        item
+        for item in (raw_accounts if isinstance(raw_accounts, list) else [])
+        if isinstance(item, dict)
+    ]
+    goals_by_id: dict[str, dict[str, Any]] = {
+        item["id"]: item
+        for item in (raw_goals if isinstance(raw_goals, list) else [])
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+    }
+
+    if args.goal is not None:
+        if args.goal not in goals_by_id:
+            print(
+                f"error: no goal {args.goal!r} in {args.state} — "
+                "the extract would reference a goal the document does not contain",
+                file=sys.stderr,
+            )
+            return EXIT_VALIDATION
+        selected = [item for item in accounts if item.get("goal_id") == args.goal]
+        if len(selected) == 0:
+            print(
+                f"error: goal {args.goal!r} has no accounts earmarked to it, so there is "
+                "nothing to project; link one with manage_state(action='update_account')",
+                file=sys.stderr,
+            )
+            return EXIT_VALIDATION
+    elif len(args.account) > 0:
+        by_account_id = {
+            item["account_id"]: item for item in accounts if isinstance(item.get("account_id"), str)
+        }
+        missing = [wanted for wanted in args.account if wanted not in by_account_id]
+        if len(missing) > 0:
+            print(
+                f"error: no account {', '.join(repr(name) for name in missing)} in {args.state}",
+                file=sys.stderr,
+            )
+            return EXIT_VALIDATION
+        # dict.fromkeys, not a set: the same id passed twice must select the account
+        # once, and the order asked for is the order returned. Several entries'
+        # run_projection objects, each with its return assumptions added, go into
+        # `run_projections` as its `projections` array, so a
+        # duplicate here would project one balance twice and overstate the fan-out.
+        selected = [by_account_id[wanted] for wanted in dict.fromkeys(args.account)]
+    else:
+        selected = accounts
+
+    skipped: list[dict[str, Any]] = []
+    projectable: list[dict[str, Any]] = []
+    for item in selected:
+        account_type = item.get("account_type")
+        if isinstance(account_type, str) and account_type in _NON_PROJECTED_ACCOUNT_TYPES:
+            skipped.append({"account_id": item.get("account_id"), "account_type": account_type})
+        else:
+            projectable.append(item)
+
+    # Over the accounts that will actually be projected, not the whole selected slice:
+    # a goal_id is a funding earmark, and nothing projects a mortgage or a house, so a
+    # stale earmark on one says nothing about the extract. Checking them too let one
+    # such link refuse every projection in the document. Narrower than the document for
+    # the same reason — a dangling link in an account nobody asked for is not this
+    # extract's problem. What remains is exactly what `_horizon_for` resolves below,
+    # which is why it can index `goals_by_id` rather than defaulting a miss away.
+    dangling = [
+        f"{item.get('account_id')!r} -> goal {item['goal_id']!r}"
+        for item in projectable
+        if isinstance(item.get("goal_id"), str) and item["goal_id"] not in goals_by_id
+    ]
+    if len(dangling) > 0:
+        print(
+            "error: dangling goal reference(s) on projected account(s): "
+            f"{'; '.join(dangling)}. Refusing to emit a partial extract — repair the "
+            "link, or drop the earmark, with manage_state.",
+            file=sys.stderr,
+        )
+        return EXIT_VALIDATION
+
+    warnings: list[str] = []
+    entries: list[dict[str, Any]] = []
+    for item in projectable:
+        account_id = item.get("account_id")
+        account_type = item.get("account_type")
+        balance = item.get("balance_cents")
+        if not _is_cents(balance):
+            print(
+                f"error: account {account_id!r} has no integer balance_cents, so it has no "
+                "initial_balance_cents to project",
+                file=sys.stderr,
+            )
+            return EXIT_VALIDATION
+        # finplan_core's Account refuses a document carrying both pin forms, so one
+        # that gets here was hand-edited. Reading the scalar and dropping the schedule
+        # would project whichever the editor did not mean, without saying which.
+        if (
+            item.get("monthly_contribution_cents") is not None
+            and item.get("contribution_schedule") is not None
+        ):
+            print(
+                f"error: account {account_id!r} carries both monthly_contribution_cents and "
+                "contribution_schedule; an account takes at most one, so which pin to "
+                "project is ambiguous",
+                file=sys.stderr,
+            )
+            return EXIT_VALIDATION
+        contribution, caveat = contribution_pin_cents(item, as_of)
+        if contribution is None:
+            # The reader names the fault when it can tell which one it is; otherwise the
+            # pin is an amount that is not an integer number of cents, or a
+            # contribution_schedule that is not an object. Reading the reason from it
+            # rather than listing the cases here keeps the two from drifting apart.
+            reason = caveat or (
+                "a malformed contribution pin (an amount that is not an integer number of "
+                "cents, or a contribution_schedule that is not an object)"
+            )
+            print(
+                f"error: account {account_id!r} has {reason}, so it has no "
+                "monthly_contribution_cents to project",
+                file=sys.stderr,
+            )
+            return EXIT_VALIDATION
+        if caveat is not None:
+            warnings.append(f"{account_id}: {caveat}")
+        months, basis, horizon_warning = _horizon_for(item, goals_by_id, as_of, args.horizon_months)
+        if horizon_warning is not None:
+            warnings.append(f"{account_id}: {horizon_warning}")
+        entries.append(
+            {
+                "account_id": account_id,
+                "name": item.get("name"),
+                "account_type": account_type,
+                "goal_id": item.get("goal_id"),
+                "allocation": item.get("allocation"),
+                "horizon_basis": basis,
+                "run_projection": {
+                    "initial_balance_cents": balance,
+                    "monthly_contribution_cents": contribution,
+                    "time_horizon_months": months,
+                },
+            }
+        )
+
+    # A pin that projects nothing is the same dead end as a goal with no accounts
+    # earmarked, and the same answer: say so rather than hand back an extract with an
+    # empty `accounts` list for the caller to discover. An *unpinned* run reports
+    # whatever the document holds, empty included — there the emptiness is the answer.
+    if len(entries) == 0 and (args.goal is not None or len(args.account) > 0):
+        pin = f"--goal {args.goal!r}" if args.goal is not None else "--account"
+        kinds = ", ".join(sorted({str(item["account_type"]) for item in skipped}))
+        print(
+            f"error: {pin} selects only accounts nothing projects ({kinds}), so there is "
+            "nothing to hand run_projection",
+            file=sys.stderr,
+        )
+        return EXIT_VALIDATION
+
+    extract = {
+        "as_of": as_of.isoformat(),
+        "accounts": entries,
+        "skipped_accounts": skipped,
+        "warnings": warnings,
+    }
+    json.dump(extract, sys.stdout, indent=2, ensure_ascii=False)
+    sys.stdout.write("\n")
+    return EXIT_OK
+
+
 def _build_parser() -> argparse.ArgumentParser:
     """Construct the argument parser and its subcommands."""
     parser = argparse.ArgumentParser(
@@ -2179,6 +2638,33 @@ def _build_parser() -> argparse.ArgumentParser:
         help="create the private directory for plan data (mode 0700) and print its path",
     )
     p_workdir.set_defaults(func=_cmd_workdir)
+
+    p_projection = subparsers.add_parser(
+        "projection-input",
+        help="extract the run_projection input slice from a state document",
+    )
+    p_projection.add_argument(
+        "--state", required=True, help="path to the local state.json, or - for stdin"
+    )
+    p_projection.add_argument(
+        "--goal", default=None, help="only the accounts earmarked to this goal id"
+    )
+    p_projection.add_argument(
+        "--account",
+        action="append",
+        default=[],
+        help="only this account id (repeatable); mutually exclusive with --goal",
+    )
+    p_projection.add_argument(
+        "--horizon-months",
+        type=int,
+        default=None,
+        help=f"horizon for accounts no goal dates (default {_DEFAULT_HORIZON_MONTHS})",
+    )
+    p_projection.add_argument(
+        "--as-of", default=None, help="ISO date the horizon counts from (default today)"
+    )
+    p_projection.set_defaults(func=_cmd_projection_input)
 
     return parser
 

@@ -39,6 +39,7 @@ Before the first read of a session, run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/f
 | `balances-by-type` | Derived: total `balance_cents` + account count grouped by `account_type`      |
 | `goals-by-status`  | Derived: goal count + summed `current_balance_cents` grouped by `status`      |
 | `net-worth`        | Derived: financial-assets / real-estate / liabilities rollup + net worth      |
+| `projection-input` | Derived: per account, the `run_projection` input slice (see below)            |
 
 ## Default file path
 
@@ -109,6 +110,61 @@ jq '
 ```
 
 Where `FILE` is the state file path (default: `./finplan_state.json`).
+
+## Projection-input extract
+
+`projection-input` returns, per projectable account, the `run_projection` parameters
+the state holds, plus the fields that identify the account and its `allocation`, so the
+full document stays out of context. Each entry's `run_projection` object is handable to
+the tool as-is once you add the return assumptions, which the state does not carry; the
+entry's `allocation` is what picks them. Several entries' `run_projection` objects, each
+with its return assumptions added, go into `run_projections` as its `projections`
+array. Real-estate and liability accounts are projected by nothing and come back under
+`skipped_accounts`, as `project_plan` reports them.
+
+`$horizon` below is the `time_horizon_months` for every account. Two things the `jq`
+form cannot do are worth the dispatcher instead: dating each account's horizon from its
+linked goal's `target_date`, and refusing the extract when an account it would project
+is earmarked to a goal the document does not contain. A stale earmark on a skipped
+real-estate or liability account, or on an account outside the `--goal`/`--account`
+slice, does not block it. It emits the same shape, with a `horizon_basis` on
+each entry and the caveats in `warnings`, and it keeps the document out of context the
+same way. `--goal` and `--account` are exclusive, and `--account` may be repeated:
+
+```
+python3 ${CLAUDE_PLUGIN_ROOT}/scripts/finplan.py projection-input --state FILE [--goal GOAL_ID | --account ACCOUNT_ID ...] [--horizon-months N] [--as-of YYYY-MM-DD]
+```
+
+<!-- BEGIN REFERENCE: jq projection-input -->
+
+```
+jq --arg as_of "$(date +%F)" --argjson horizon 360 '
+  # Real estate plus every liability AccountType. The same set lives in four places:
+  # finplan_core AccountCategory (accounts/categories.py), finplan.py
+  # _NON_PROJECTED_ACCOUNT_TYPES, the net-worth rollup above, and here. Keep them in
+  # sync — a liability missing here is handed to run_projection as a compounding asset.
+  def projected:
+    (.account_type | IN("real_estate","mortgage","credit_card","student_loan","auto_loan","personal_loan","other_loan")) | not;
+  { as_of: $as_of,
+    accounts: [ .accounts[] | select(projected) | {
+        account_id, name, account_type, goal_id, allocation,
+        horizon_basis: "option",
+        run_projection: {
+          initial_balance_cents: .balance_cents,
+          # Both pin forms, scalar first: an account carries at most one, and reading
+          # only the scalar reports a scheduled pin as zero. A schedule that ended
+          # before as_of contributes nothing. A schedule window, annual_growth_rate and
+          # real_terms frame are otherwise lost in one constant figure.
+          monthly_contribution_cents: (.monthly_contribution_cents // (.contribution_schedule | if . == null then null elif ((.end_date // "")[:10]) as $e | ($e != "" and $e < $as_of) then 0 else .monthly_amount_cents end) // 0),
+          time_horizon_months: $horizon } } ],
+    skipped_accounts: [ .accounts[] | select(projected | not) | {account_id, account_type} ],
+    # Present for shape. The caveats belong here — a flattened schedule, a goal whose
+    # target_date has passed — and only the dispatcher form computes them.
+    warnings: [] }
+' FILE
+```
+
+<!-- END REFERENCE: jq projection-input -->
 
 ## Important
 
