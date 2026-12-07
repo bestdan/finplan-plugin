@@ -23,6 +23,12 @@ Static lookup data for FinPlan MCP tools. Embedded here to avoid unnecessary too
 | `taxable_cd`                | Certificate of Deposit (cash, fixed term)                             |
 | `ibonds`                    | Series I Savings Bonds (inflation-protected, purchase limits)         |
 | `crypto_exchange`           | Cryptocurrency exchange account                                       |
+| `able_account`              | ABLE (529A) tax-advantaged disability savings account                 |
+| `donor_advised_fund`        | Donor-advised fund (irrevocable charitable giving account)            |
+| `business_equity`           | Ownership stake in a privately held business                          |
+| `cash_value_life_insurance` | Cash value of a permanent life insurance policy                       |
+| `trust_assets`              | Assets held in a trust the household is a beneficiary of              |
+| `collectibles`              | Collectibles held as a store of value (art, metals, wine)             |
 | `mortgage`                  | Mortgage loan (liability account, tracks outstanding principal)       |
 | `real_estate`               | Real estate property (asset account, tracks property value)           |
 | `credit_card`               | Revolving credit-card debt (liability, tracks balance owed)           |
