@@ -163,10 +163,22 @@ def compute_state_hash(document: dict[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _fs_step(step: str, path: str) -> None:
+    """Called just before each filesystem step a concurrent writer could race.
+
+    ``step`` is ``read``, ``flock``, ``link``, ``excl-create`` or ``replace``; ``path``
+    is the file the step reads, locks or writes (never a temporary name). It does nothing
+    here. The race test replaces it to land an edit, a deletion, a create or a crash at
+    exactly that step, and enumerates the steps by recording a clean save, so a new
+    step routed through this is tested with no new test.
+    """
+
+
 def _read_text(source: str) -> str:
     """Read text from a file path, or from stdin when ``source`` is ``-``."""
     if source == "-":
         return sys.stdin.read()
+    _fs_step("read", source)
     with open(source, encoding="utf-8") as handle:
         return handle.read()
 
@@ -611,6 +623,7 @@ def content_hash(data: bytes) -> str:
 
 def _read_destination(path: str) -> _Destination:
     """Read the file a save would replace, or raise :class:`_SaveError`."""
+    _fs_step("read", path)
     try:
         with open(path, "rb") as handle:
             return _Destination(handle.read())
@@ -657,6 +670,7 @@ def _replace_with(target: str, data: bytes) -> None:
     """Atomically make ``target`` hold ``data``, through a unique temporary file."""
     tmp_path = _write_temp(target, data)
     try:
+        _fs_step("replace", target)
         os.replace(tmp_path, target)
     finally:
         _remove_quietly(tmp_path)
@@ -698,6 +712,7 @@ def _file_lock(path: str, warnings: list[Any]) -> Generator[None, None, None]:
     """
     fd = os.open(path + ".lock", os.O_RDWR | os.O_CREAT, 0o644)
     try:
+        _fs_step("flock", path)
         locked = _acquire_lock(fd)
         if not locked:
             warnings.append(
@@ -789,6 +804,7 @@ def _install_new(tmp_path: str, out_path: str) -> bool:
     ``O_EXCL`` create claims the name and a replace fills it.
     """
     try:
+        _fs_step("link", out_path)
         os.link(tmp_path, out_path)
         return True
     except FileExistsError:
@@ -796,10 +812,12 @@ def _install_new(tmp_path: str, out_path: str) -> bool:
     except OSError:
         pass
     try:
+        _fs_step("excl-create", out_path)
         os.close(os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
     except FileExistsError:
         return False
     try:
+        _fs_step("replace", out_path)
         os.replace(tmp_path, out_path)
     except BaseException:
         # The rename did not happen, so out_path is still this call's empty
@@ -929,6 +947,7 @@ def _install(
                         )
                 else:
                     _replace_with(out_path + ".bak", current.data)
+                    _fs_step("replace", out_path)
                     os.replace(tmp_path, out_path)
             finally:
                 _remove_quietly(tmp_path)
