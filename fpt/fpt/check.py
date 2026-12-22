@@ -1,10 +1,22 @@
 """``fpt check``: an offline shape check of a state file against the cached state schema.
 
-The state file's own ``schema_fingerprint`` selects the JSON Schema. It is fetched once
-from ``GET /v1/schema/state/{fingerprint}`` and cached under the user cache directory,
-keyed by fingerprint: a fingerprint's schema never changes, so the cache never expires and
-a hit makes no request. The schema never reaches standard output. The state file is never
-sent anywhere; the schema GET is the only network call.
+The state file's own ``schema_fingerprint`` selects the JSON Schema. It is fetched from
+``GET /v1/schema/state/{fingerprint}`` and cached under the user cache directory, keyed by
+fingerprint. A fingerprint's schema never changes, but whether it is still *current* does:
+the day a newer schema ships, the server's answer flips to ``current: false`` and names
+``superseded_by``. So the cache keeps two kinds of entry apart:
+
+- An entry that says ``current: false`` is final and is used with no request.
+- An entry that says ``current: true`` is used with no request for a day after the server
+  last confirmed it. After that, the next run revalidates it with a conditional GET
+  (``If-None-Match`` with the stored ``ETag``, which the server derives from the
+  response's metadata: everything but the schema, ``current`` and ``superseded_by``
+  included): a 304 confirms it, a 200 replaces it. When the revalidation
+  gets no answer (offline, rate-limited, or a server error), the file is still checked against the cached schema, and the
+  output reports its currency as unknown (``current: null``) rather than failing.
+
+The schema never reaches standard output. The state file is never sent anywhere; the
+schema GET is the only network call.
 
 This is a shape check, not validation: the server stays the final validator. Unknown keys
 are accepted, as the server accepts them. Errors use the member shape of the server's
@@ -25,10 +37,12 @@ import os
 import re
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
@@ -44,6 +58,10 @@ from fpt.save import content_hash
 CACHE_ENV = "FPT_CACHE_DIR"
 DEFAULT_LIMIT = 20
 _TIMEOUT_SECONDS = 20
+# How long the server's word that a cached schema is current is trusted without asking again.
+REVALIDATE_AFTER_SECONDS = 24 * 60 * 60
+# Bookkeeping fpt adds to a cached response: the ETag and when the server last confirmed it.
+_CACHE_META = "_fpt_cache"
 _FINGERPRINT = re.compile(r"[0-9a-f]{16}")
 _CONTEXT_LINES = 2
 _LINE_CLIP = 120
@@ -90,8 +108,33 @@ def _read_cache(fingerprint: str) -> dict[str, Any] | None:
     return body if _usable(body) else None
 
 
-def _write_cache(fingerprint: str, body: dict[str, Any]) -> None:
+def _now() -> float:
+    """The clock, in one place so tests can move it."""
+    return time.time()
+
+
+def _cache_meta(entry: dict[str, Any]) -> tuple[str | None, float]:
+    """The stored ETag and confirmation time; an entry written before either was kept has neither."""
+    meta = entry.get(_CACHE_META)
+    if not isinstance(meta, dict):
+        return None, 0.0
+    etag = meta.get("etag")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    checked = meta.get("checked_at")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    return (
+        etag if isinstance(etag, str) else None,
+        float(checked) if isinstance(checked, int | float) else 0.0,
+    )
+
+
+def _write_cache(
+    fingerprint: str,
+    body: dict[str, Any],
+    etag: str | None = None,
+    checked_at: float | None = None,
+) -> None:
     """Write the cache entry atomically; a failure only costs the next run a fetch."""
+    stamp = _now() if checked_at is None else checked_at
+    body = {**body, _CACHE_META: {"etag": etag, "checked_at": stamp}}
     path = _cache_path(fingerprint)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -124,16 +167,26 @@ def _unknown_fingerprint(source: str, message: str, hint: str) -> FptError:
     )
 
 
-def _fetch_schema(fingerprint: str, source: str) -> dict[str, Any]:
-    """GET the schema response for ``fingerprint``; raise :class:`FptError` on failure."""
+def _fetch_schema(
+    fingerprint: str, source: str, etag: str | None = None
+) -> tuple[dict[str, Any], str | None] | None:
+    """GET the schema response for ``fingerprint`` and its ``ETag``.
+
+    With ``etag``, the GET is conditional, and ``None`` means the server answered 304: the
+    cached response is still exact. Raise :class:`FptError` on failure.
+    """
     origin = server_origin()
-    request = build_request(
-        f"{origin}/v1/schema/state/{fingerprint}", headers={"Accept": "application/json"}
-    )
+    headers = {"Accept": "application/json"}
+    if etag:
+        headers["If-None-Match"] = etag
+    request = build_request(f"{origin}/v1/schema/state/{fingerprint}", headers=headers)
     try:
         with _open(request) as response:
             raw = response.read()
+            new_etag = response.headers.get("ETag") if response.headers else None
     except urllib.error.HTTPError as exc:
+        if exc.code == 304 and etag:
+            return None
         detail: dict[str, Any] = {}
         with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
             parsed = json.loads(exc.read())
@@ -168,8 +221,8 @@ def _fetch_schema(fingerprint: str, source: str) -> dict[str, Any]:
         raise FptError(
             ExitCode.NETWORK,
             f"cannot reach {origin} for the state schema: {getattr(exc, 'reason', exc)}",
-            "Check the network and FPT_SERVER_URL, then retry. A schema already fetched for "
-            "this fingerprint is cached and needs no network.",
+            "Check the network and FPT_SERVER_URL, then retry. Once a fingerprint's schema "
+            "is cached, a run that cannot reach the server checks against the cache.",
             source=origin,
         ) from exc
     try:
@@ -188,11 +241,27 @@ def _fetch_schema(fingerprint: str, source: str) -> dict[str, Any]:
             "Retry later.",
             source=origin,
         )
-    return body  # pyright: ignore[reportUnknownVariableType]
+    return body, new_etag  # pyright: ignore[reportUnknownVariableType]
 
 
-def load_schema(fingerprint: str, source: str) -> tuple[dict[str, Any], str]:
-    """The schema response for ``fingerprint`` and where it came from (``cache``/``server``)."""
+@dataclass(frozen=True)
+class LoadedSchema:
+    """A schema response and how far its ``current`` flag can be trusted.
+
+    ``source`` is ``server`` (fetched this run) or ``cache``. ``confirmed_at`` is when the
+    server last said a current schema was current; ``unconfirmed`` means it was due to be
+    asked again and could not be, so its currency is unknown (``confirmed_at`` then dates
+    the last confirmation, if there was one).
+    """
+
+    body: dict[str, Any]
+    source: str
+    confirmed_at: float | None = None
+    unconfirmed: str | None = None
+
+
+def load_schema(fingerprint: str, source: str) -> LoadedSchema:
+    """The schema response for ``fingerprint``, from the cache or the server."""
     if not _FINGERPRINT.fullmatch(fingerprint):
         raise _unknown_fingerprint(
             source,
@@ -201,11 +270,41 @@ def load_schema(fingerprint: str, source: str) -> tuple[dict[str, Any], str]:
             _MIGRATE_HINT,
         )
     cached = _read_cache(fingerprint)
-    if cached is not None:
-        return cached, "cache"
-    body = _fetch_schema(fingerprint, source)
-    _write_cache(fingerprint, body)
-    return body, "server"
+    if cached is None:
+        fetched = _fetch_schema(fingerprint, source)
+        assert fetched is not None  # an unconditional GET never answers 304
+        body, etag = fetched
+        return _from_server(fingerprint, body, etag)
+    if cached.get("current") is not True:
+        return LoadedSchema(cached, "cache")
+    etag, checked_at = _cache_meta(cached)
+    if 0 <= _now() - checked_at < REVALIDATE_AFTER_SECONDS:
+        return LoadedSchema(cached, "cache", confirmed_at=checked_at)
+    try:
+        fetched = _fetch_schema(fingerprint, source, etag)
+    except FptError as exc:
+        if exc.exit_code is ExitCode.VALIDATION:
+            # Not a missing answer: the server does not know this fingerprint (the
+            # migrate error), or FPT_SERVER_URL is malformed. Both fail as on a cache miss.
+            raise
+        # Keep the last confirmation (if any) so the caller can see how old the answer is.
+        last = checked_at if checked_at > 0 else None
+        return LoadedSchema(cached, "cache", confirmed_at=last, unconfirmed=exc.message)
+    if fetched is None:
+        cached.pop(_CACHE_META, None)
+        now = _now()
+        _write_cache(fingerprint, cached, etag, checked_at=now)
+        return LoadedSchema(cached, "cache", confirmed_at=now)
+    body, new_etag = fetched
+    return _from_server(fingerprint, body, new_etag)
+
+
+def _from_server(fingerprint: str, body: dict[str, Any], etag: str | None) -> LoadedSchema:
+    """Cache a schema the server just sent; a current one counts as confirmed now."""
+    now = _now()
+    _write_cache(fingerprint, body, etag, checked_at=now)
+    confirmed = now if body.get("current") is True else None
+    return LoadedSchema(body, "server", confirmed_at=confirmed)
 
 
 # --- value summaries --------------------------------------------------------------------
@@ -584,17 +683,31 @@ def _cmd_check(args: argparse.Namespace) -> int:
     digest = content_hash(raw)
     document = parse_json(raw, path)
     fingerprint = schema_fingerprint(document, path, digest)
-    body, origin = load_schema(fingerprint, path)
+    loaded = load_schema(fingerprint, path)
+    body = loaded.body
     current = bool(body.get("current"))
     superseded_by = body.get("superseded_by")
     schema_info: dict[str, Any] = {
         "fingerprint": fingerprint,
         "current": current,
-        "source": origin,
+        "source": loaded.source,
     }
     warnings: list[str] = []
     next_action: str | None = None
-    if not current:
+    if loaded.confirmed_at is not None:
+        schema_info["confirmed_at"] = datetime.fromtimestamp(
+            loaded.confirmed_at, timezone.utc
+        ).isoformat(timespec="seconds")
+    if loaded.unconfirmed is not None:
+        # A schema due to be rechecked that could not be: say so rather than claim current.
+        schema_info["current"] = None
+        warnings.append(
+            f"Could not confirm that schema {fingerprint} is still current, so {path} was "
+            f"checked against the cached copy ({loaded.unconfirmed}). The shape check holds "
+            "either way; run `fpt check` again online to learn whether the file needs "
+            "migrate_state."
+        )
+    elif not current:
         schema_info["superseded_by"] = superseded_by
         newer = f" to {superseded_by}" if superseded_by else ""
         warnings.append(
@@ -602,8 +715,8 @@ def _cmd_check(args: argparse.Namespace) -> int:
             f"schema, not the current one. Refresh it{newer} with the migrate_state tool."
         )
         next_action = "Fix any errors, then refresh the file with the migrate_state tool."
-    elif origin == "cache":
-        schema_info["note"] = "current as of when the schema was cached"
+    elif loaded.confirmed_at is not None and loaded.source == "cache":
+        schema_info["note"] = "current as of confirmed_at; rechecked with the server daily"
 
     errors = schema_errors(document, body["json_schema"])
     if not errors:
@@ -672,7 +785,9 @@ def register_check(subparsers: Any) -> None:
         "check",
         help="check a state file's shape offline against the cached state schema",
         description="Check FILE's shape against the state schema its schema_fingerprint "
-        "names. The schema is fetched once from the server and cached; the file is never "
+        "names. The schema is fetched from the server and cached; a cached current schema "
+        "is rechecked with the server once a day, so the outdated-schema warning fires "
+        "after a newer schema ships. The file is never "
         "sent anywhere, and the server stays the final validator. A valid file prints "
         "data.valid; an invalid one exits 2 with errors[] (pointer, detail, type, "
         "expected, found, and where known account_id, account_name, record_id, "
