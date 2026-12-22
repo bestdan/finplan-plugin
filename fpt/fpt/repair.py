@@ -96,7 +96,7 @@ def _repair(args: argparse.Namespace) -> dict[str, Any]:
             pointer="/schema_fingerprint",
         )
     schema = check.load_schema(fingerprint, path).body
-    errors = check.schema_errors(document, schema["json_schema"])
+    errors = check.schema_errors(document, schema["json_schema"], fingerprint)
     if errors:
         first = errors[0]
         raise FptError(

@@ -11,9 +11,10 @@ the day a newer schema ships, the server's answer flips to ``current: false`` an
   last confirmed it. After that, the next run revalidates it with a conditional GET
   (``If-None-Match`` with the stored ``ETag``, which the server derives from the
   response's metadata: everything but the schema, ``current`` and ``superseded_by``
-  included): a 304 confirms it, a 200 replaces it. When the revalidation
-  gets no answer (offline, rate-limited, or a server error), the file is still checked against the cached schema, and the
-  output reports its currency as unknown (``current: null``) rather than failing.
+  included): a 304 confirms it, a 200 replaces it. When the revalidation gets no usable
+  answer (offline, rate-limited, a server error, or another fingerprint's schema), the
+  cached entry is kept, the file is still checked against it, and the output reports its
+  currency as unknown (``current: null``) rather than failing.
 
 The schema never reaches standard output. The state file is never sent anywhere; the
 schema GET is the only network call.
@@ -31,10 +32,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import http
 import http.client
 import json
 import os
 import re
+import shlex
 import sys
 import tempfile
 import time
@@ -44,16 +47,18 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, cast
-
-from jsonschema.exceptions import ValidationError
-from jsonschema.validators import validator_for
+from typing import TYPE_CHECKING, Any, cast
 
 from fpt.auth import server_origin
 from fpt.client import build_request
 from fpt.exit_codes import EXIT_CODES_HELP, ExitCode
 from fpt.output import FptError, emit, envelope
 from fpt.save import content_hash
+
+if TYPE_CHECKING:
+    # jsonschema is slow to import, so `schema_errors` imports it: every fpt command loads
+    # this module, and only those that check a shape should pay for it.
+    from jsonschema.exceptions import ValidationError
 
 CACHE_ENV = "FPT_CACHE_DIR"
 DEFAULT_LIMIT = 20
@@ -105,7 +110,8 @@ def _read_cache(fingerprint: str) -> dict[str, Any] | None:
         body = json.loads(_cache_path(fingerprint).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return body if _usable(body) else None
+    # An older fpt cached a response without checking whose schema it was.
+    return body if _usable(body) and body.get("fingerprint") == fingerprint else None
 
 
 def _now() -> float:
@@ -149,6 +155,13 @@ def _write_cache(
             raise
     except OSError:
         return
+
+
+def _status_phrase(code: int) -> str:
+    try:
+        return http.HTTPStatus(code).phrase
+    except ValueError:
+        return ""
 
 
 def _open(request: urllib.request.Request) -> Any:
@@ -208,10 +221,11 @@ def _fetch_schema(
                 source=origin,
                 error="rate_limited",
             ) from exc
+        why = detail.get("message") or exc.reason or _status_phrase(exc.code)
         raise FptError(
             ExitCode.SERVER,
-            f"{origin} answered the schema request with HTTP {exc.code}: "
-            f"{detail.get('message') or exc.reason}",
+            f"{origin} answered the schema request with HTTP {exc.code}"
+            + (f": {why}" if why else "."),
             "Retry later. The state file was not checked.",
             source=origin,
         ) from exc
@@ -238,6 +252,15 @@ def _fetch_schema(
         raise FptError(
             ExitCode.SERVER,
             f"{origin} sent a schema response with no json_schema.",
+            "Retry later.",
+            source=origin,
+        )
+    served = body.get("fingerprint")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    if served != fingerprint:
+        raise FptError(
+            ExitCode.SERVER,
+            f"{origin} sent the schema for fingerprint {_clip(repr(served))} when asked for "  # pyright: ignore[reportUnknownArgumentType]
+            f"{fingerprint}.",
             "Retry later.",
             source=origin,
         )
@@ -516,15 +539,61 @@ def _detail(problem: Problem) -> str:
     return f"{where} fails the schema's {problem.validator} rule ({rule}).{found}"
 
 
-def schema_errors(document: Any, schema: dict[str, Any]) -> list[dict[str, Any]]:
+def _broken_schema(fingerprint: str, why: str) -> FptError:
+    cached = str(_cache_path(fingerprint))
+    return FptError(
+        ExitCode.SERVER,
+        f"The schema for fingerprint {fingerprint} is broken: {_clip(why)}",
+        f"Delete the cached schema, {cached}, then run `fpt check` again. If the error comes "
+        "back, the server is sending a broken schema: retry later. The state file was not "
+        "checked; do not edit it for this error.",
+        source=cached,
+    )
+
+
+def _violations(document: Any, schema: dict[str, Any], fingerprint: str) -> list[ValidationError]:
+    """jsonschema's errors for ``document``; raise :class:`FptError` when ``schema`` is broken."""
+    from jsonschema.exceptions import SchemaError, UnknownType
+    from jsonschema.validators import Draft202012Validator, validator_for
+    from referencing.exceptions import Unresolvable
+
+    # Bound first, for check_schema below: a malformed `$schema` makes validator_for raise.
+    validator_class: Any = Draft202012Validator
+    failure: Exception | None = None
+    errors: list[ValidationError] = []
+    try:
+        validator_class = validator_for(schema)
+        errors = list(validator_class(schema).iter_errors(document))
+    except UnknownType as exc:
+        raise _broken_schema(fingerprint, f"unknown type {exc.type!r}") from exc
+    except Unresolvable as exc:
+        raise _broken_schema(fingerprint, str(exc)) from exc
+    except Exception as exc:
+        failure = exc
+    if failure is None and not errors:
+        return []
+    # A malformed keyword surfaces as whatever its validator trips on (AttributeError,
+    # TypeError, re.error), or as errors that blame the file (`required: "abc"`). Checking
+    # the schema itself costs more than checking the file, so ask only now whether the
+    # schema is to blame; if an exception is not its fault, it is a bug in fpt.
+    try:
+        validator_class.check_schema(schema)
+    except SchemaError as exc:
+        raise _broken_schema(fingerprint, exc.message) from exc
+    if failure is not None:
+        raise failure
+    return errors
+
+
+def schema_errors(document: Any, schema: dict[str, Any], fingerprint: str) -> list[dict[str, Any]]:
     """Every shape problem in ``document``, as ``errors[]`` items sorted by pointer.
 
     List indexes in a pointer sort in numeric order, so ``/accounts/2`` precedes ``/accounts/10``.
+    ``fingerprint`` names the schema in the :class:`FptError` raised when it is broken.
     """
-    validator = validator_for(schema)(schema)
     keyed: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     seen: set[tuple[str, str, str]] = set()
-    for error in validator.iter_errors(document):
+    for error in _violations(document, schema, fingerprint):
         for problem in _expand(error):
             pointer = pointer_of(problem.path)
             item: dict[str, Any] = {
@@ -606,6 +675,27 @@ def read_bytes(path: str) -> bytes:
 
 
 _CURSOR_TAG_LENGTH = 12
+_CURSOR = re.compile(rf"([0-9]{{1,9}})\.([0-9a-f]{{{_CURSOR_TAG_LENGTH}}})")
+
+# On Windows: a path every shell reads the same bare, and one no quoting makes safe in all.
+_BARE_PATH = re.compile(r"[A-Za-z0-9_.:/][A-Za-z0-9_.:/-]*")
+_UNQUOTABLE = re.compile(r"[$`%!\u201c\u201d\u201e]|\\\\")
+
+
+def _command_path(path: str) -> str:
+    """``path`` as it goes in a suggested command, or ``FILE`` when no spelling is safe.
+
+    POSIX shells share ``shlex.quote``. On Windows the reader may be in cmd, PowerShell or
+    Git Bash, and only double quotes group a path in all three (cmd does not know single
+    quotes). A backslash needs them too: Git Bash drops a bare one. Inside double quotes
+    some shell still expands ``$``, a backtick, ``%`` or ``!``, collapses ``\\\\``, or
+    (PowerShell) closes on a curly quote, so such a path is left for the reader to fill in.
+    """
+    if sys.platform != "win32":
+        return shlex.quote(path)
+    if _BARE_PATH.fullmatch(path):
+        return path
+    return "FILE" if _UNQUOTABLE.search(path) else f'"{path}"'
 
 
 def _cursor(offset: int, digest: str) -> str:
@@ -622,11 +712,11 @@ def _offset(args: argparse.Namespace) -> tuple[int, str | None]:
             "Pass --limit 1 or more.",
             source="arguments",
         )
-    if not args.cursor:
+    if args.cursor is None:
         return 0, None
-    number, dot, tag = str(args.cursor).partition(".")
-    if dot and number.isascii() and number.isdigit() and len(tag) == _CURSOR_TAG_LENGTH:
-        return int(number), tag
+    match = _CURSOR.fullmatch(args.cursor)
+    if match:
+        return int(match[1]), match[2]
     raise FptError(
         ExitCode.VALIDATION,
         f"--cursor {args.cursor!r} is not a cursor.",
@@ -718,7 +808,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
     elif loaded.confirmed_at is not None and loaded.source == "cache":
         schema_info["note"] = "current as of confirmed_at; rechecked with the server daily"
 
-    errors = schema_errors(document, body["json_schema"])
+    errors = schema_errors(document, body["json_schema"], fingerprint)
     if not errors:
         return emit(
             envelope(
@@ -731,37 +821,37 @@ def _cmd_check(args: argparse.Namespace) -> int:
         )
 
     count = len(errors)
+    recheck = f"fpt check {_command_path(path)}"
     if tag is not None and tag != digest[-_CURSOR_TAG_LENGTH:]:
         # The offset counts into the error list of the file the cursor came from. Once
         # the file changes, that list shifts, and the offset would silently skip errors.
         raise FptError(
             ExitCode.VALIDATION,
             f"{path} changed since that --cursor was issued.",
-            f"Run `fpt check {path}` again without --cursor.",
+            f"Run `{recheck}` again without --cursor.",
             source="arguments",
             details={"input_hash": digest},
         )
     if offset >= count:
         raise FptError(
             ExitCode.VALIDATION,
-            f"--cursor {args.cursor} is past the end: {path} now has {count} "
+            f"--cursor {args.cursor} is past the end: {path} has {count} "
             f"problem{'s' if count != 1 else ''}.",
-            f"Run `fpt check {path}` again without --cursor.",
+            f"Run `{recheck}` again without --cursor.",
             source="arguments",
             details={"total": count, "input_hash": digest},
         )
     page = errors[offset : offset + args.limit]
     more = offset + args.limit < count
     next_cursor = _cursor(offset + args.limit, digest) if more else None
-    continue_with = (
-        f"fpt check {path} --limit {args.limit} --cursor {next_cursor}" if more else None
-    )
-    follow = f"Fix the errors, then run `fpt check {path}` again."
+    continue_with = f"{recheck} --limit {args.limit} --cursor {next_cursor}" if more else None
+    follow = f"Fix the errors, then run `{recheck}` again."
     raise FptError(
         ExitCode.VALIDATION,
         f"{path} does not match the state schema: {count} problem{'s' if count != 1 else ''}.",
         "Fix each error at its pointer: `expected` says what is allowed and `found` what the "
-        "file holds. Edit only those values. The server still validates the file on upload."
+        "file holds. Where a required property is missing, add it. Change nothing else. The "
+        "server still validates the file on upload."
         + (f" More errors remain; page with `{continue_with}`." if continue_with else ""),
         source=path,
         error="invalid_state_shape",
