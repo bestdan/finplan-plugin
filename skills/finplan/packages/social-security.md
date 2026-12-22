@@ -62,7 +62,7 @@ When `inflation > 0`, COLA defaults to the inflation rate and `lifetime_benefits
 
 ### estimate_social_security_spousal_benefit and estimate_social_security_survivor_benefit
 
-`own_pia_cents` defaults to 0 on both. The spousal tool's `claiming_age_years` is 62-70; the survivor tool's is 60-70.
+`own_pia_cents` defaults to 0 on both. The spousal tool's `claiming_age_years` is 62-70; the survivor tool's is 60-70. The survivor's own PIA is ignored before 62, and the survivor's full retirement age follows a separate birth-year schedule from the retired-worker one.
 
 ## Typical workflow
 
