@@ -5,13 +5,13 @@ description: Save FinPlan state edits to the local state file with the fpt CLI. 
 
 # fpt: saving FinPlan state
 
-`fpt` is a local command-line client for FinPlan. It keeps the user's state file correct: every change to that file goes through `fpt save`, which applies the server's response and checks the result against the server's hash before writing anything. fpt holds no financial logic; the FinPlan server does every calculation.
+`fpt` is a local command-line client for FinPlan. It keeps the user's state file correct: plan edits go through `fpt save`, which applies the server's response and checks the result against the server's hash before writing anything. fpt holds no financial logic; the FinPlan server does every calculation.
 
 This skill was installed by `fpt skills install` and describes the fpt that installed it. Run `fpt --version` to see which that is, and `fpt <command> --help` for every flag.
 
 ## Rules
 
-- **Save only through `fpt save`.** Never write, edit, copy over or move the state file (`finplan_state.json`, `*_finplan_state.json`) yourself: not with a file-writing tool, not with a shell (`>`, `jq … > file`, `cp`, `mv`, `tee`), and not with an inline script. Rebuilding the document by hand drops fields and saves transient metadata, which is the failure fpt exists to prevent.
+- **Save plan edits through `fpt save` and repair broken files through `fpt repair`.** Never write, edit, copy over or move the state file (`finplan_state.json`, `*_finplan_state.json`) yourself: not with a file-writing tool, not with a shell (`>`, `jq … > file`, `cp`, `mv`, `tee`), and not with an inline script. Rebuilding the document by hand drops fields and saves transient metadata, which is the failure fpt exists to prevent.
 - **Ask before writing.** Tell the user what will change in their plan and get their agreement before the `manage_state` call that changes it.
 - **Never print or paste credentials.** Do not echo an API key or token, read one into the conversation, or put one in a command line.
 - **Do not copy a `.pending.json` file over the state file.** It is a response that arrived too late; redo the edit instead (see exit code 3).
@@ -42,6 +42,10 @@ This skill was installed by `fpt skills install` and describes the fpt that inst
    Pass the response's `state_ref` as `--state-ref` when it has one. A save records the ref the server stored its result under, so the next `fpt ref` needs no upload.
 
 `fpt save` handles every response shape: an `update_*` change, a `remove_*`, a person change, and a full document. It writes only when the result reproduces the response's `state_hash` and the file still has the hash you recorded. A successful write keeps the previous file as `<state file>.bak`.
+
+## Repair a broken state file
+
+Run `fpt check FILE`. For a shape error, write a small RFC 6902 patch against the reported pointers and run `fpt repair --dry-run --patch fix.json FILE`. For invalid JSON, write only the replacement lines and run `fpt repair --dry-run --lines START-END --from fix.txt FILE` (1-based, inclusive). Dry-run checks the proposed changes without uploading. After reviewing them with the user, repeat without `--dry-run` to validate the copy with the server and install it, keeping the original as `FILE.bak`. Use the server's `migrate_state` for a schema upgrade.
 
 ## Output
 

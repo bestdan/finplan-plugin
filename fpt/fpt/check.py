@@ -492,7 +492,8 @@ def _json_error(path: str, text: str, exc: json.JSONDecodeError) -> FptError:
 # --- the command ------------------------------------------------------------------------
 
 
-def _read(path: str) -> bytes:
+def read_bytes(path: str) -> bytes:
+    """Read a local input file, reporting I/O errors through the CLI."""
     try:
         with open(path, "rb") as handle:
             return handle.read()
@@ -535,11 +536,8 @@ def _offset(args: argparse.Namespace) -> tuple[int, str | None]:
     )
 
 
-def _cmd_check(args: argparse.Namespace) -> int:
-    path: str = args.file
-    offset, tag = _offset(args)
-    raw = _read(path)
-    digest = content_hash(raw)
+def parse_json(raw: bytes, path: str) -> Any:
+    """Parse a UTF-8 input, reporting the line and context of a syntax error."""
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
@@ -551,10 +549,13 @@ def _cmd_check(args: argparse.Namespace) -> int:
             error="invalid_json",
         ) from exc
     try:
-        document: Any = json.loads(text)
+        return json.loads(text)
     except json.JSONDecodeError as exc:
         raise _json_error(path, text, exc) from exc
 
+
+def schema_fingerprint(document: Any, path: str, digest: str) -> str:
+    """Read the schema identifier or report why the document cannot be checked."""
     fingerprint: Any = (
         cast("dict[str, Any]", document).get("schema_fingerprint")
         if isinstance(document, dict)
@@ -573,6 +574,16 @@ def _cmd_check(args: argparse.Namespace) -> int:
             details={"input_hash": digest},
         )
 
+    return fingerprint
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    path: str = args.file
+    offset, tag = _offset(args)
+    raw = read_bytes(path)
+    digest = content_hash(raw)
+    document = parse_json(raw, path)
+    fingerprint = schema_fingerprint(document, path, digest)
     body, origin = load_schema(fingerprint, path)
     current = bool(body.get("current"))
     superseded_by = body.get("superseded_by")

@@ -23,6 +23,7 @@ from fpt.commands import register_check_saved, register_hash, register_save
 from fpt.exit_codes import EXIT_CODES_HELP, ExitCode
 from fpt.output import FptError, emit_error
 from fpt.refs import register_forget, register_ref, register_upload
+from fpt.repair import register_repair
 from fpt.skills import register_skills
 
 
@@ -38,7 +39,8 @@ class _Parser(argparse.ArgumentParser):
         raise FptError(
             ExitCode.VALIDATION,
             f"{self.prog}: {message}",
-            f"Run `{self.prog} --help` for the arguments it takes.",
+            self.get_default("argument_hint")
+            or f"Run `{self.prog} --help` for the arguments it takes.",
             source="arguments",
         )
 
@@ -50,6 +52,7 @@ COMMANDS: list[Callable[[Any], None]] = [
     register_hash,
     register_check_saved,
     register_check,
+    register_repair,
     register_skills,
     register_auth,
     register_upload,

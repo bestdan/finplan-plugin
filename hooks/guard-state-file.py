@@ -2,9 +2,8 @@
 """PreToolUse hook: deny Write and Edit on a FinPlan state file.
 
 With the plugin installed, the model never writes ``*finplan_state.json`` itself.
-Every write goes through ``finplan.py save``, which applies the server's response
-and checks it against the server's ``state_hash``. A hand-written file drops fields
-the model did not retype.
+Plan edits go through ``finplan.py save``. Broken files go through ``fpt repair``,
+which checks a copy and has the server validate it before installation.
 
 Reads the hook payload on stdin. For a Write or Edit whose ``file_path`` names a
 state file (basename ``finplan_state.json`` or ``<name>_finplan_state.json``), prints
@@ -30,13 +29,13 @@ STATE_SUFFIX = "finplan_state.json"
 GUARDED_TOOLS = frozenset({"Write", "Edit"})
 
 REASON = (
-    "FinPlan state files are written only by finplan.py, never with Write or Edit. "
+    "Never change a FinPlan state file with Write or Edit. "
     "To change the plan, call manage_state, then run /finplan:save-state, which saves "
     "the response with `finplan.py save` and checks it against the server's state_hash. "
     "Do not write the file through the shell either: no `>` redirect, `jq ... > file`, "
     "`cp`, `mv`, `tee` or `python3 -c`. A redirect onto the file being read empties it "
-    "before jq runs. If the file is malformed, tell the user rather than repairing it "
-    "by hand."
+    "before jq runs. For a broken file, run /finplan:repair-state. Write only the "
+    "fix file."
 )
 
 

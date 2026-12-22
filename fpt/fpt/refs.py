@@ -302,12 +302,20 @@ def _post_state(
         if exc.code in (401, 403):
             raise _refused(what, exc.code) from exc
         if exc.code == 400 and error == "invalid_state":
+            errors = body.get("errors")
+            first: Any = (
+                cast("list[Any]", errors)[0] if isinstance(errors, list) and errors else None
+            )
+            pointer = (
+                cast("dict[str, Any]", first).get("pointer") if isinstance(first, dict) else None
+            )
             raise FptError(
                 ExitCode.VALIDATION,
                 f"{what}: the server says the file is not a valid state document",
                 "Run `fpt check FILE` to see which fields are wrong, and fix those. Do "
                 "not pass the file as state_json instead: the server refuses it the same way.",
                 source="server",
+                pointer=pointer if isinstance(pointer, str) else None,
             ) from exc
         # 413 (too large to keep) and 503 (store full) are the server's limits, not bad input.
         code = ExitCode.SERVER if exc.code >= 500 or exc.code == 413 else ExitCode.VALIDATION
@@ -438,13 +446,15 @@ class Uploaded:
     warnings: list[Any]
 
 
+def upload_document(data: bytes, origin: str, credential: Credential) -> tuple[str, dict[str, Any]]:
+    """Post a copy with the same content-based idempotency key for upload and repair."""
+    input_hash = save.content_hash(data)
+    return input_hash, _post_state(origin, credential, data, f"fpt-upload:{input_hash}")
+
+
 def upload(state_file: str, origin: str, credential: Credential, now: float) -> Uploaded:
     """Upload ``state_file`` and cache its ref; install a migrated version first."""
-    data = _read(state_file)
-    input_hash = save.content_hash(data)
-    # One key per content: a retry, or a second upload of the same file while its ref is
-    # live, replays the first answer (and renews the ref) instead of storing a copy.
-    handle = _post_state(origin, credential, data, f"fpt-upload:{input_hash}")
+    input_hash, handle = upload_document(_read(state_file), origin, credential)
     state_ref = cast("str", handle["state_ref"])
     stored_hash = handle.get("content_hash")
     warnings: list[Any] = list(cast("list[Any]", handle.get("warnings") or []))

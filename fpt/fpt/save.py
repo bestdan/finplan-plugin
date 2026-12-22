@@ -917,19 +917,45 @@ def _install(
             unchanged.
     """
     data = (json.dumps(document, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    return install_checked(data, out_path, expected, result_hash, response, warnings)
+
+
+def install_checked(
+    data: bytes,
+    out_path: str,
+    expected: str | None,
+    result_hash: str,
+    response: dict[str, Any] | None,
+    warnings: list[Any],
+) -> tuple[bool, _Destination]:
+    """Install verified bytes under the lock, keeping the replaced bytes as a backup.
+
+    Only a server response can be a duplicate delivery or be saved as pending.
+    A local repair (no response) must always match the file it was prepared against.
+    """
     try:
         with _file_lock(out_path, warnings):
             current = _read_destination(out_path)
-            if current.state_hash == result_hash and current.data is not None:
+            if (
+                response is not None
+                and current.state_hash == result_hash
+                and current.data is not None
+            ):
                 _record_duplicate(out_path, current.data, warnings)
                 return False, current
-            _check_fresh(out_path, expected, current, response, keep_pending=True)
+            _check_fresh(
+                out_path, expected, current, response or {}, keep_pending=response is not None
+            )
             tmp_path = _write_temp(out_path, data)
             try:
                 if current.data is None:
                     if not _install_new(tmp_path, out_path):
                         raise _stale_write(
-                            out_path, expected, _read_destination(out_path), response, True
+                            out_path,
+                            expected,
+                            _read_destination(out_path),
+                            response or {},
+                            response is not None,
                         )
                 else:
                     _replace_with(out_path + ".bak", current.data)
@@ -1479,53 +1505,58 @@ def _show(value: Any) -> str:
     return text if len(text) <= _MAX_VALUE_CHARS else text[: _MAX_VALUE_CHARS - 1] + "…"
 
 
-class _Changes:
-    """The differences :func:`_diff` finds: the first :data:`_MAX_CHANGES`, and a count of all."""
-
-    def __init__(self) -> None:
-        self.shown: list[dict[str, Any]] = []
-        self.total = 0
-
-
-def _diff(before: Any, after: Any, path: _KeyPath, out: _Changes) -> None:
-    """Record every leaf-level difference between two JSON values in ``out``.
-
-    Objects compare by key, lists by index (so removing an item from the middle of a
-    list reads as the items after it changing, which is still where to look). A value
-    whose type changed is reported whole. Every difference is counted, and the first
-    :data:`_MAX_CHANGES` are kept, so the caller can say exactly how many it left out.
-    """
+def document_changes(
+    before: Any, after: Any, path: _KeyPath = ()
+) -> Generator[dict[str, Any], None, None]:
+    """Yield changed items by JSON Pointer, comparing objects by key and lists by index."""
     if isinstance(before, dict) and isinstance(after, dict):
         for key in before:
             if key not in after:
-                _diff_leaf(path + (key,), before[key], None, "removed", out)
+                yield {
+                    "pointer": _pointer(path + (key,)),
+                    "change": "removed",
+                    "before": before[key],
+                }
             else:
-                _diff(before[key], after[key], path + (key,), out)
+                yield from document_changes(before[key], after[key], path + (key,))
         for key in after:
             if key not in before:
-                _diff_leaf(path + (key,), None, after[key], "added", out)
+                yield {"pointer": _pointer(path + (key,)), "change": "added", "after": after[key]}
     elif isinstance(before, list) and isinstance(after, list):
         for index in range(max(len(before), len(after))):
             if index >= len(after):
-                _diff_leaf(path + (index,), before[index], None, "removed", out)
+                yield {
+                    "pointer": _pointer(path + (index,)),
+                    "change": "removed",
+                    "before": before[index],
+                }
             elif index >= len(before):
-                _diff_leaf(path + (index,), None, after[index], "added", out)
+                yield {
+                    "pointer": _pointer(path + (index,)),
+                    "change": "added",
+                    "after": after[index],
+                }
             else:
-                _diff(before[index], after[index], path + (index,), out)
+                yield from document_changes(before[index], after[index], path + (index,))
     elif type(before) is not type(after) or before != after:
-        _diff_leaf(path, before, after, "changed", out)
+        yield {"pointer": _pointer(path), "change": "changed", "before": before, "after": after}
 
 
-def _diff_leaf(path: _KeyPath, before: Any, after: Any, kind: str, out: _Changes) -> None:
-    out.total += 1
-    if len(out.shown) >= _MAX_CHANGES:
-        return
-    change: dict[str, Any] = {"pointer": _pointer(path), "change": kind}
-    if kind != "added":
-        change["before"] = _show(before)
-    if kind != "removed":
-        change["after"] = _show(after)
-    out.shown.append(change)
+def bounded_changes(before: Any, after: Any) -> tuple[list[dict[str, Any]], int]:
+    """The first :data:`_MAX_CHANGES` differences, each side cut by :func:`_show`, and how many in all.
+
+    Bounded so a replaced subtree reports where it changed without its whole content.
+    """
+    shown: list[dict[str, Any]] = []
+    total = 0
+    for change in document_changes(before, after):
+        total += 1
+        if len(shown) < _MAX_CHANGES:
+            for side in ("before", "after"):
+                if side in change:
+                    change[side] = _show(change[side])
+            shown.append(change)
+    return shown, total
 
 
 def check_saved(
@@ -1607,7 +1638,8 @@ def _compare_with_record(path: str) -> tuple[dict[str, Any], bytes | None]:
         result["status"] = "match"
         return result, recorded.data
     result["status"] = "changed"
-    changes = _Changes()
+    changes: list[dict[str, Any]] = []
+    total = 0
     if current.data is None:
         result["deleted"] = True
     else:
@@ -1616,9 +1648,9 @@ def _compare_with_record(path: str) -> tuple[dict[str, Any], bytes | None]:
         except ValueError:
             result["unparseable"] = True
         else:
-            _diff(json.loads(recorded.data.decode("utf-8")), now, (), changes)
-    result["changes"] = changes.shown
-    result["more_changes"] = changes.total - len(changes.shown)
+            changes, total = bounded_changes(json.loads(recorded.data.decode("utf-8")), now)
+    result["changes"] = changes
+    result["more_changes"] = total - len(changes)
     return result, recorded.data
 
 
