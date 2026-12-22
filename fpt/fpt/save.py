@@ -32,7 +32,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
 from typing import Any, Union
 
 # Response keys that are transport/verification metadata, never persisted state.
@@ -58,13 +58,19 @@ _TRANSIENT_KEYS: tuple[str, ...] = (
     "candidate_owner_ids",
 )
 
-# List sections in a UserState document, keyed by the field each item is identified
-# by. ``accounts`` keys on ``account_id``; every other list section keys on ``id``.
+# Every list section of a UserState document, keyed by the fields that identify an
+# item in it. An excluded account's external id is scoped to its source system.
+RECORD_KEYS: dict[str, tuple[str, ...]] = {
+    "accounts": ("account_id",),
+    "goals": ("id",),
+    "income_streams": ("id",),
+    "expenses": ("id",),
+    "excluded_external_accounts": ("system", "external_id"),
+}
+
+# The sections manage_state edits item by item: those with a single id field.
 _LIST_SECTIONS: dict[str, str] = {
-    "accounts": "account_id",
-    "goals": "id",
-    "income_streams": "id",
-    "expenses": "id",
+    section: keys[0] for section, keys in RECORD_KEYS.items() if len(keys) == 1
 }
 
 # The removal action for each list section. Its response carries only the removed
@@ -1505,20 +1511,18 @@ def _show(value: Any) -> str:
     return text if len(text) <= _MAX_VALUE_CHARS else text[: _MAX_VALUE_CHARS - 1] + "…"
 
 
-def document_changes(
-    before: Any, after: Any, path: _KeyPath = ()
-) -> Generator[dict[str, Any], None, None]:
-    """Yield changed items by JSON Pointer, comparing objects by key and lists by index."""
+def diff_fields(before: Any, after: Any, path: _KeyPath = ()) -> Iterator[dict[str, Any]]:
+    """Yield raw changes to JSON values. Objects compare by key and arrays by index."""
     if isinstance(before, dict) and isinstance(after, dict):
         for key in before:
-            if key not in after:
+            if key in after:
+                yield from diff_fields(before[key], after[key], path + (key,))
+            else:
                 yield {
                     "pointer": _pointer(path + (key,)),
                     "change": "removed",
                     "before": before[key],
                 }
-            else:
-                yield from document_changes(before[key], after[key], path + (key,))
         for key in after:
             if key not in before:
                 yield {"pointer": _pointer(path + (key,)), "change": "added", "after": after[key]}
@@ -1537,9 +1541,14 @@ def document_changes(
                     "after": after[index],
                 }
             else:
-                yield from document_changes(before[index], after[index], path + (index,))
+                yield from diff_fields(before[index], after[index], path + (index,))
     elif type(before) is not type(after) or before != after:
         yield {"pointer": _pointer(path), "change": "changed", "before": before, "after": after}
+
+
+def write_json_atomic(path: str, document: Any) -> None:
+    """Write a complete JSON file beside its destination, then replace it."""
+    _replace_with(path, (json.dumps(document, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
 
 
 def bounded_changes(before: Any, after: Any) -> tuple[list[dict[str, Any]], int]:
@@ -1549,7 +1558,7 @@ def bounded_changes(before: Any, after: Any) -> tuple[list[dict[str, Any]], int]
     """
     shown: list[dict[str, Any]] = []
     total = 0
-    for change in document_changes(before, after):
+    for change in diff_fields(before, after):
         total += 1
         if len(shown) < _MAX_CHANGES:
             for side in ("before", "after"):
