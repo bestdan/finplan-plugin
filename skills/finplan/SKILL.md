@@ -43,11 +43,11 @@ https://mcp.finplan.tools/mcp
 
 ## When a call fails
 
-A tool that runs and cannot do what was asked returns `success: false` with `error` (a short category) and `message` (what was wrong, usually naming the field). Some failures add `action` (the recovery step) or `errors` (one entry per rejected item). Read them, correct the input, and call again. Don't resend an identical call, and don't present any part of a failed result as an answer.
+A tool that cannot do what was asked reports it in one of two ways, and both mean the call failed. Most calculators (tax, RMD, Social Security, pension, mortgage payment, account limits) return an MCP error whose text is `Error calling tool '<name>': <what was wrong>`. Other tools return `success: false` with `error` (a short category) and `message` (what was wrong, usually naming the field). Some failures add `action` (the recovery step) or `errors` (one entry per rejected item). Read them, correct the input, and call again. Don't resend an identical call, and don't present any part of a failed result as an answer.
 
 - **`state_ref_expired`**: the `st_…` handle lapsed (refs have a roughly 60-minute sliding TTL). If the ref came from `finplan.py ref`, run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/finplan.py ref <state file> --rejected <that ref>` once and make the same call with the ref it prints. Otherwise, or if that fails, make the same call with the full `state_json` in place of `state_ref`, as its `action` says.
 - **A batch entry fails alone**: `run_projections` and `calculate_portfolio_characteristics_batch` put `{success: false, error, message}` in that entry's slot and still return the others. Check every entry.
-- **Rejected before the tool runs**: a wrong type or a missing required parameter comes back as an MCP error, not a `success: false` result. Call `describe_finplan_tool` for the live schema and fix the arguments.
+- **Rejected before the tool runs**: a wrong type or a missing required parameter comes back as an MCP error that starts `1 validation error for call[<name>]` and lists each bad field. Call `describe_finplan_tool` for the live schema and fix the arguments.
 
 ## If MCP tools aren't available
 
