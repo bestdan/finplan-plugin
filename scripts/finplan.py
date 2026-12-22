@@ -1035,7 +1035,12 @@ def _download_source(url: str) -> tuple[str, str]:
     download directory. Anything else would let a model install a file it wrote and
     hashed itself, which is the hand-write the plugin's hook exists to stop.
     """
-    parsed = urllib.parse.urlsplit(url)
+    try:
+        # urlsplit rejects some hosts outright: an unclosed IPv6 bracket ("http://["),
+        # or one that changes under NFKC normalization.
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError as exc:
+        raise _rejected_url(url, "it is not a valid URL") from exc
     if parsed.scheme == "https":
         prefix = _file_server_prefix()
         if not url.startswith(prefix) or parsed.query or parsed.fragment:

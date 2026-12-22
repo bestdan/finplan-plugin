@@ -101,14 +101,22 @@ def server_origin(env: Mapping[str, str] | None = None) -> str:
     """The FinPlan server fpt signs in to: ``FPT_SERVER_URL``, else production."""
     source = os.environ if env is None else env
     value = source.get(SERVER_ENV, "").strip() or DEFAULT_SERVER
-    parsed = urllib.parse.urlsplit(value)
+    not_a_server_url = FptError(
+        ExitCode.VALIDATION,
+        f"{SERVER_ENV} is not an http(s) URL: {value!r}",
+        f"Set {SERVER_ENV} to the server's origin, e.g. {DEFAULT_SERVER}, or unset it.",
+        source="environment",
+    )
+    try:
+        # urlsplit rejects some hosts outright: an unclosed IPv6 bracket ("http://["),
+        # or one that changes under NFKC normalization. A bad port ("https://x:abc")
+        # raises only when it is read.
+        parsed = urllib.parse.urlsplit(value)
+        _ = parsed.port
+    except ValueError as e:
+        raise not_a_server_url from e
     if parsed.scheme not in ("https", "http") or not parsed.netloc:
-        raise FptError(
-            ExitCode.VALIDATION,
-            f"{SERVER_ENV} is not an http(s) URL: {value!r}",
-            f"Set {SERVER_ENV} to the server's origin, e.g. {DEFAULT_SERVER}, or unset it.",
-            source="environment",
-        )
+        raise not_a_server_url
     # The key is a 30-day credential: never send it in cleartext beyond this machine.
     if parsed.scheme == "http" and parsed.hostname not in _LOOPBACK_HOSTS:
         raise FptError(
