@@ -38,7 +38,7 @@ https://mcp.finplan.tools/mcp
 - **Displaying money**: Money values from tools are in cents. **Always reformat for display**: divide by 100 and format as `$X,XXX.XX` (e.g., `10000000` → `$100,000.00`). Use the `_dollars` field when available for convenience, but the `_cents` field is the canonical value
 - **Rates/returns**: Float decimals. `0.07` = 7%, `0.15` = 15%
 - **Percentages**: Integer 0-100 for allocations. Float 0.0-1.0 for rates
-- **Tax year**: `calculate_federal_tax_liability`, `calculate_amt`, `get_tax_parameters`, `analyze_roth_conversion`, `model_iso_exercise`, `model_nqso_exercise`, and `model_rsu_vest` accept `tax_year` 2026 only. `calculate_federal_income_tax`, `calculate_capital_gains_tax_rate`, and `calculate_payroll_tax` accept 2024-2026
+- **Tax year**: `calculate_federal_tax_liability`, `analyze_roth_conversion`, `calculate_amt`, `get_tax_parameters`, `calculate_rmd_shortfall_penalty`, `model_iso_exercise`, `model_nqso_exercise`, and `model_rsu_vest` accept `tax_year` 2026 and 2027. The first two refuse a year when an input needs a table that year lacks: Medicare premiums for `irmaa_lookback_magi_cents`, the state's own tables for `state_code`. Drop that input to get the federal result. `calculate_federal_income_tax`, `calculate_capital_gains_tax_rate`, and `calculate_payroll_tax` accept 2024-2027. All default to 2026
 - **All tools return**: `success`, `summary`/`message`, plus detailed fields
 
 ## When a call fails
