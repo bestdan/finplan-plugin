@@ -110,7 +110,7 @@ Same withholding rule as `model_nqso_exercise` (flat 22% up to the $1M aggregate
 
 Whether a traditional IRA contribution is deductible turns on income only when the person **or their spouse** is covered by a retirement plan at work. Ask about both on a married return. On a joint return the covered spouse and the other spouse get different income ranges; for a separate filer who lived with their spouse at any time in the year, either spouse's coverage triggers the same $0-$10,000 range. Coverage left out is never assumed. If it changes the answer, `deductible_cents` is `null`, `coverage_needed` names what to ask, and `if_covered` / `if_not_covered` give the outcomes. When both spouses' coverage is needed there is a third outcome, `if_only_spouse_covered`. Ask the user, or show every outcome.
 
-Call it once per contributing spouse with the couple's modified AGI, figured **before** any IRA deduction, and add the deductions into `above_the_line_adjustments_cents`. The nondeductible part becomes IRA basis (Form 8606), which FinPlan does not track, so its tools tax that part again when it is withdrawn or converted. `project_plan` does not deduct IRA contributions.
+Call it once per contributing spouse with the couple's modified AGI, figured **before** any IRA deduction, and add the deductions into `above_the_line_adjustments_cents`. The nondeductible part becomes IRA basis (Form 8606), which FinPlan does not track, so its tools tax that part again when it is withdrawn or converted. `project_plan` applies the same limits itself to pinned traditional IRA contributions; see [projection.md](projection.md#project_plan).
 
 ### calculate_payroll_tax
 
