@@ -28,12 +28,12 @@ Project investment growth with uncertainty using analytical or Monte Carlo metho
 
 **Two input modes. Provide either, not both:**
 
-1. **Constant returns** — `expected_annual_return` (0.07 = 7%), `annual_volatility` (0.15 = 15%), and `time_horizon_months` (required in this mode). Supports `fees`, `inflation`, and custom `percentiles`.
+1. **Constant returns** — `expected_annual_return` (0.07 = 7%), `annual_volatility` (0.15 = 15%), and `time_horizon_months` (required in this mode).
 2. **Time-varying returns** — `return_distribution_timeline` with monthly entries for glide paths: `{"month": 1, "return": 0.07, "volatility": 0.15}` (1-indexed, sequential). The time horizon is derived from the timeline length.
 
-`inflation` (default 0.025; 0 gives nominal dollars) and `percentiles` (default [10, 25, 50, 75, 90]) apply to constant-return mode only.
+`inflation` (default 0.025; 0 gives nominal dollars) and `percentiles` (default [10, 25, 50, 75, 90]) apply to both modes, and so does `fees`.
 
-**Contribution inputs:**
+**Contribution inputs.** FinPlan never raises these amounts for `inflation`, so unless it is 0 a constant amount buys less every year: at 2.5% inflation, $5,000 in month 360 buys what about $2,400 buys today. Say so when you report a depletion probability for a constant withdrawal, because it understates the risk of spending that keeps up with prices. For amounts that rise, write them out in `contribution_timeline`.
 
 - `monthly_contribution_cents` is a constant monthly contribution (default 0); negative means withdrawal. In retirement mode it is the pre-retirement (accumulation) contribution. It is mutually exclusive with `contribution_timeline`.
 - `contribution_timeline` is `{month, contribution_cents}` per month (1-indexed, sequential, one entry per month of the horizon; negative means withdrawal). It is mutually exclusive with `monthly_contribution_cents` and `retirement_month`.
@@ -62,6 +62,7 @@ The response is described under [Working with file-based responses](#working-wit
 
 - With `retirement_month`, the solved amount plays the role of `retirement_withdrawal_cents`: it is taken from that month on, with the accumulation contributions before it and `retirement_income_cents` after it kept. Otherwise it replaces `monthly_contribution_cents` from month 1. `solves_for` and `withdrawal_start_month` say which.
 - `monthly_withdrawal_cents` and `annual_withdrawal_cents` (12x) are the amount; `withdrawal_rate` is the annual amount as a share of the starting balance (`null` for a zero balance); `achieved_depletion_probability` is the probability at that amount.
+- **Don't compare the amount directly with a fixed withdrawal you pass in** (`retirement_withdrawal_cents`, or a negative `monthly_contribution_cents`). The solved amount keeps its buying power; the fixed one doesn't, so a larger fixed withdrawal can show a lower chance of running out. With `inflation` 0 both are fixed dollar amounts and can be compared.
 - `target_met` is false, with an amount of 0, when the other cashflows alone already deplete more often than the target.
 - Not combinable with `contribution_timeline`. Always sampled, so a path-dependent fee is rejected when a target is passed.
 - The solve draws its own fixed sample of 8192 paths (`total_paths`) and ignores `method`, `iterations` and `seed`. Its `achieved_depletion_probability` is for the solved withdrawal, so don't compare it with `depletion`, which is for the projection's own inputs.

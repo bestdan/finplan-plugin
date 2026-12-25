@@ -21,7 +21,7 @@ Don't load data files into context or hardcode their arrays in HTML/JS — see [
 
 ## Tool notes
 
-On `generate_projection_fan_chart` and `generate_projection_comparison_chart`, `inflation` defaults to 0.0; when > 0, chart values are in today's purchasing power.
+On `generate_projection_fan_chart` and `generate_projection_comparison_chart`, `inflation` defaults to 0.0; when > 0, chart values are in today's purchasing power. `monthly_contribution_cents` is a fixed dollar amount on both: it does not rise with `inflation`.
 
 ### generate_projection_fan_chart
 
