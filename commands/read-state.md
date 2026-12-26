@@ -153,9 +153,10 @@ jq --arg as_of "$(date +%F)" --argjson horizon 360 '
           initial_balance_cents: .balance_cents,
           # Both pin forms, scalar first: an account carries at most one, and reading
           # only the scalar reports a scheduled pin as zero. A schedule that ended
-          # before as_of contributes nothing. A schedule window, annual_growth_rate and
-          # real_terms frame are otherwise lost in one constant figure.
-          monthly_contribution_cents: (.monthly_contribution_cents // (.contribution_schedule | if . == null then null elif ((.end_date // "")[:10]) as $e | ($e != "" and $e < $as_of) then 0 else .monthly_amount_cents end) // 0),
+          # before as_of contributes nothing, and an amount_steps entry already in force
+          # replaces the base. A schedule window, annual_growth_rate, real_terms frame and
+          # later steps are otherwise lost in one constant figure.
+          monthly_contribution_cents: (.monthly_contribution_cents // (.contribution_schedule | if . == null then null elif ((.end_date // "")[:10]) as $e | ($e != "" and $e < $as_of) then 0 else ([$as_of, (.start_date // "")[:10]] | max) as $on | (([.amount_steps[]? | select(.effective_date <= $on)] | max_by(.effective_date) | .amount_cents) // .monthly_amount_cents) end) // 0),
           time_horizon_months: $horizon } } ],
     skipped_accounts: [ .accounts[] | select(projected | not) | {account_id, account_type} ],
     # Present for shape. The caveats belong here — a flattened schedule, a goal whose

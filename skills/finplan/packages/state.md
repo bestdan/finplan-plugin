@@ -81,11 +81,12 @@ Fetch it **once** to author a valid state in a single pass, instead of discoveri
 
 Money that arrives, stops or changes on a known date has a typed field. Put it there, never in `notes`: projections ignore `notes`, so a date written there has no effect.
 
-| Case                                          | Field (links to its full shape)                                                        | Frame                                                 |
-| --------------------------------------------- | -------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| A bonus or other one-off sum paid into a goal | goal [`deposit_schedule`](goals.md#create_goal)                                        | nominal (face value on that date)                     |
-| A goal contribution that runs for a window    | goal [`contribution_schedule`](goals.md#create_goal)                                   | nominal, or today's dollars when `real_terms` is true |
-| A raise, or an expense that changes on a date | income stream or expense [`amount_steps`](budget.md#dated-amount-changes-amount_steps) | the item's own `price_level`                          |
+| Case                                          | Field (links to its full shape)                                                                                                                     | Frame                                                 |
+| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| A bonus or other one-off sum paid into a goal | goal [`deposit_schedule`](goals.md#create_goal)                                                                                                     | nominal (face value on that date)                     |
+| A goal contribution that runs for a window    | goal [`contribution_schedule`](goals.md#create_goal)                                                                                                | nominal, or today's dollars when `real_terms` is true |
+| A contribution that changes on a date         | `amount_steps` in the goal's [`contribution_schedule`](goals.md#create_goal) or the account's [`contribution_schedule`](accounts.md#create_account) | the schedule's own `real_terms`                       |
+| A raise, or an expense that changes on a date | income stream or expense [`amount_steps`](budget.md#dated-amount-changes-amount_steps)                                                              | the item's own `price_level`                          |
 
 A tax-savings goal funded at $1,293/mo from Sep 2026 through Apr 2027, plus two $10,800 bonus deposits, and a salary that rises to $209,000 on 2026-10-02:
 
@@ -102,8 +103,8 @@ A tax-savings goal funded at $1,293/mo from Sep 2026 through Apr 2027, plus two 
 
 - **Enter a bonus once.** A bonus paid into a goal is either a goal `deposit_schedule` entry or income (a `one_time` income stream, optionally linked to the goal with `goal_id` and `funding_role`), not both. Entering it both ways puts the same dollars in the plan twice.
 - `contribution_schedule` replaces `contribution_amount_cents` and `contribution_percentage`: a goal with a `contribution_schedule` carries neither scalar.
-- Projections skip a deposit dated before today (it is already in the balance), and list in `schedule_warnings` any deposit, or a `contribution_schedule` start, beyond the projection's horizon.
-- Each field's full shape and rules are in [goals.md](goals.md#create_goal) (the two goal fields) and [budget.md](budget.md#dated-amount-changes-amount_steps) (`amount_steps`).
+- Projections skip a deposit dated before today (it is already in the balance), and list in `schedule_warnings` any deposit, or a `contribution_schedule` start or step, beyond the projection's horizon.
+- Each field's full shape and rules are in [goals.md](goals.md#create_goal) (the two goal fields), [accounts.md](accounts.md#create_account) (the account's `contribution_schedule`) and [budget.md](budget.md#dated-amount-changes-amount_steps) (income stream and expense `amount_steps`).
 
 ### get_sample_profile
 

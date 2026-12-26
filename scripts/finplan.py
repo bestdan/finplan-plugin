@@ -2260,9 +2260,11 @@ def _is_cents(value: Any) -> bool:
 def contribution_pin_cents(account: dict[str, Any], as_of: date) -> tuple[int | None, str | None]:
     """The account's constant monthly contribution pin, and a caveat when flattened.
 
-    Reads both pin forms the way ``Account.contribution_pin_base_cents`` does — the
-    scalar ``monthly_contribution_cents``, else a ``contribution_schedule``'s base
-    ``monthly_amount_cents`` — so a scheduled pin is not silently read as zero.
+    Reads both pin forms: the scalar ``monthly_contribution_cents``, else a
+    ``contribution_schedule``'s amount in force, so a scheduled pin is not silently read
+    as zero. As in ``ContributionSchedule.amounts_from``, that amount is the latest
+    ``amount_steps`` entry effective by ``as_of`` (or by a later ``start_date``), else the
+    base ``monthly_amount_cents``.
 
     An absent pin is ``0``: the account contributes nothing. A pin that is *present*
     but not an integer number of cents (``5000.0``) returns ``None`` for the caller
@@ -2274,10 +2276,10 @@ def contribution_pin_cents(account: dict[str, Any], as_of: date) -> tuple[int | 
     contribution the household is no longer making for every month of the horizon.
 
     The caveat is for a schedule a constant figure cannot say — one with a window, an
-    ``annual_growth_rate``, or a ``real_terms`` frame. A bare schedule is numerically
-    identical to the scalar pin of the same amount (``ContributionSchedule``'s own
-    docstring says so), so it earns no caveat: warning on every pinned account would
-    leave the genuinely lossy ones indistinguishable.
+    ``annual_growth_rate``, a ``real_terms`` frame, or a later ``amount_steps`` entry. A
+    bare schedule is numerically identical to the scalar pin of the same amount
+    (``ContributionSchedule``'s own docstring says so), so it earns no caveat: warning on
+    every pinned account would leave the genuinely lossy ones indistinguishable.
     """
     scalar = account.get("monthly_contribution_cents")
     if scalar is not None:
@@ -2312,6 +2314,26 @@ def contribution_pin_cents(account: dict[str, Any], as_of: date) -> tuple[int | 
             "starts, so it contributes nothing; its base monthly_amount_cents is not "
             "the amount to project"
         )
+    # Each step is (date, amount); one that is not both is refused, as a bad base is.
+    steps = []
+    raw_steps = schedule.get("amount_steps")
+    if raw_steps is None:
+        raw_steps = []
+    for raw_step in raw_steps if isinstance(raw_steps, list) else [None]:
+        step = raw_step if isinstance(raw_step, dict) else {}
+        effective, amount = _parse_iso_day(step.get("effective_date")), step.get("amount_cents")
+        if effective is None or not _is_cents(amount):
+            return None, (
+                "a contribution_schedule amount_steps entry without both an ISO "
+                "effective_date (YYYY-MM-DD) and an integer amount_cents"
+            )
+        steps.append((effective, amount))
+    first_day = as_of if start_date is None else max(as_of, start_date)
+    in_force = [step for step in steps if step[0] <= first_day]
+    source = "its base monthly_amount_cents"
+    if len(in_force) > 0:
+        effective, base = max(in_force)
+        source = f"its amount_steps amount from {effective.isoformat()}"
     # A date that is set but unreadable is a data problem, as an unreadable goal
     # target_date is: say so, while projecting the base for the whole horizon.
     unreadable = [
@@ -2322,7 +2344,7 @@ def contribution_pin_cents(account: dict[str, Any], as_of: date) -> tuple[int | 
     if len(unreadable) > 0:
         return base, (
             f"contribution_schedule {' and '.join(unreadable)} is not an ISO date "
-            "(YYYY-MM-DD), so that bound was ignored and the base monthly_amount_cents "
+            f"(YYYY-MM-DD), so that bound was ignored and {source} "
             "is projected for the whole horizon"
         )
 
@@ -2332,13 +2354,14 @@ def contribution_pin_cents(account: dict[str, Any], as_of: date) -> tuple[int | 
         for name, value in (("starts", start_date), ("ends", end_date))
         if value is not None
     ]
-    lossy = window or growth or schedule.get("real_terms")
+    later_steps = [step for step in steps if step[0] > first_day]
+    lossy = window or growth or schedule.get("real_terms") or later_steps
     if not lossy:
         return base, None
     detail = f" (it {' and '.join(window)})" if window else ""
     return base, (
-        f"contribution_schedule flattened to its base monthly_amount_cents{detail}; its "
-        "window, annual_growth_rate and real_terms frame cannot be expressed as a "
+        f"contribution_schedule flattened to {source}{detail}; its window, "
+        "annual_growth_rate, real_terms frame and later amount_steps cannot be expressed as a "
         "constant monthly_contribution_cents — use project_plan, or build a "
         "contribution_timeline, for the time-varying pin"
     )
