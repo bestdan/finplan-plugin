@@ -76,14 +76,14 @@ Static lookup data for FinPlan MCP tools. Embedded here to avoid unnecessary too
 
 ## Projection Methods
 
-| Value           | Description                                                                     |
-| --------------- | ------------------------------------------------------------------------------- |
-| `closed_form`   | Analytical projection with direct percentile computation (default, recommended) |
-| `auto`          | Automatically select deterministic or Monte Carlo based on volatility           |
-| `deterministic` | Force deterministic projection (requires zero volatility)                       |
-| `monte_carlo`   | Force Monte Carlo simulation (works with any volatility)                        |
+| Value         | Description                                                                                                                                         |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `auto`        | Default. `closed_form` where the formula is exact, otherwise `monte_carlo`.                                                                         |
+| `closed_form` | An exact formula, for a balance with no money moving in or out. Rejects contributions, withdrawals and fixed-dollar fees unless volatility is zero. |
+| `monte_carlo` | Simulates many paths of random returns. Works with any cashflows and volatility.                                                                    |
+| `fixed`       | One path of fixed returns. Requires zero volatility.                                                                                                |
 
-Use `closed_form` for most cases. Use `monte_carlo` only for complex scenarios or to validate closed-form results.
+Use `auto`, and read `method` in the result for what ran. `project_plan` and `compare_scenarios` accept every value except `closed_form`, because most plans have money moving in or out.
 
 ## Portfolio Assumption Presets
 
