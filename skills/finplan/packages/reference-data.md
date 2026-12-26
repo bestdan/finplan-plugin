@@ -83,7 +83,7 @@ Static lookup data for FinPlan MCP tools. Embedded here to avoid unnecessary too
 | `monte_carlo` | Simulates many paths of random returns. Works with any cashflows and volatility.                                                                    |
 | `fixed`       | One path of fixed returns. Requires zero volatility.                                                                                                |
 
-Use `auto`, and read `method` in the result for what ran. `project_plan` and `compare_scenarios` accept every value except `closed_form`, because most plans have money moving in or out.
+Use `auto`, and read `method` in the result for what ran. `project_plan` and `compare_scenarios` accept only `auto` and `monte_carlo`.
 
 ## Portfolio Assumption Presets
 
