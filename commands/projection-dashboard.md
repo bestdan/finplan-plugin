@@ -122,7 +122,8 @@ For each goal, generate the appropriate chart type:
 - Fan chart bands (P10-P90) overlaid on the combined median line
 - Dashed purple net deposits line showing total capital committed (initial balance + cumulative contributions)
 - Milestone markers for retirement age and SS start age
-- Use chained projections: accumulation phase (positive contributions) then retirement phase (negative contributions = withdrawals minus SS income)
+- Make a separate `run_projection` call for this chart that runs to age 90 (`time_horizon_months` as in Step 3a), because the Step 3b call stops at the target date. Set `retirement_month` to the first month of retirement, or 1 for someone already retired: contributions come before it, then `retirement_withdrawal_cents` less `retirement_income_cents`, both in today's dollars and rising with inflation. If retirement starts after age 90, leave out the retirement inputs
+- `retirement_income_cents` starts at `retirement_month`. If Social Security starts later, pass `contribution_timeline`, with one net amount for every month, instead of the contribution and retirement inputs: contributions, then minus spending, then Social Security minus spending. Timeline amounts are fixed in dollars, so multiply the spending and Social Security for month m by (1 + inflation)^((m - 1) / 12), then round each month's net amount to a whole cent (fractional cents are rejected)
 
 **Target-amount goals** (goal_type = "education", "emergency_fund", "home_downpayment", "major_purchase"):
 
