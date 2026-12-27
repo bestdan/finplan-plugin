@@ -42,6 +42,7 @@ Other input notes:
 
 - `other_income_cents` is ordinary income with no state exclusion attached.
 - `federal_agi_cents` is for states whose exclusions carry an income cutoff, `federal_taxable_income_cents` for states that start from it, and `federal_tax_paid_cents` for the states that subtract it (OR, AL, MO). `0` means not supplied.
+- `capital_gains_cents` is the net gain, negative for a loss. At most $3,000 of a net loss ($1,500 married filing separately) lowers state income, the federal limit; `explanation` says when the loss was limited. A state's own loss rules are not modeled, and some states allow less.
 - `long_term_capital_gains_cents` is the long-term part of `capital_gains_cents`, for Washington's capital gains excise tax only. It is not added to total income. State it before WA's standard deduction and after WA's exemptions (real estate, retirement-account assets).
 - With `ny_itemized_deductions`, state income **before** any deduction; the tool applies the larger of NY itemized or standard. `{}` applies the standard deduction alone.
 
@@ -149,7 +150,7 @@ Input notes:
 
 - `future_marginal_rate` is a decimal (0.30 = 30%); `expected_annual_return` defaults to `0.06`.
 - The federal income components follow the same rules as `calculate_federal_tax_liability`: `wages_cents` must exclude RSU/NQSO supplemental compensation, capital losses are entered as negative gains, and `mortgage_origination_year` is required when `mortgage_interest_cents > 0` (ignored otherwise). `capital_loss_carryover_cents` is measured with the conversion made: in a year when deductions exceed income, converting can use up part of a loss that would otherwise carry over, and the break-even does not value that.
-- `state_capital_gains_cents` is taxed as entered. For a net loss, enter it after the state's own limit.
+- `state_capital_gains_cents` takes a net loss as a negative number and applies the federal limit ($3,000, or $1,500 married filing separately), as `capital_gains_cents` does on `calculate_state_and_local_income_tax`. A note in `assumptions` says when the loss was limited.
 - Provide `state_code` (with the `state_*` income components) to fold resident state+local income tax on the conversion into the cost and break-even; unsupported states are refused with an error. `locality` is ignored when `state_code` is omitted. Every `state_*` component defaults to 0, and `state_code` with all of them left at 0 is accepted as a (degenerate) all-zero state base. State components are stated after any state deduction the caller applies.
 - `state_retirement_distribution_cents` is distributions already received this year, before the conversion. The conversion amount is added automatically as an additional taxpayer retirement distribution — it is not entered here. The conversion is attributed to the taxpayer, not the spouse, so `state_spouse_retirement_distribution_cents` excludes it too. On a joint return, `state_pension_cents` is the taxpayer's; the spouse's goes in `state_spouse_pension_cents`.
 - `state_age` gates age-gated state retirement exclusions (e.g. NY's pension exclusion requires 59.5), and also gates the exclusion for the converted amount itself, since it is classified as a retirement distribution. Leaving it at 0 forfeits the exclusion. `state_spouse_age` is ignored unless `filing_status` is `married_joint`.
