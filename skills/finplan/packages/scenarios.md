@@ -6,7 +6,7 @@ Create, apply, and compare plan scenarios — "what if" deltas (retire at 60, sa
 
 - **Scenario**: a named, ordered list of typed overrides (a delta) applied against a base `UserState`. It stores only inputs; outcomes are always re-derived.
 - **Override**: one typed change, tagged by `kind`: `retirement_age`, `return_assumption`, `inflation`, `tax_rate` (at least one of `marginal_ordinary_rate` / `ltcg_rate`), `monthly_contribution`, `account_balance`, `income_change`, `expense_change`, `goal_target`. Amounts are in cents. E.g. `{"kind": "retirement_age", "age": 60}`.
-- **BaseRef**: identifies the base plan: `{"state_hash": "sha256:…"}` plus an optional `"state_ref": "st_…"` in-session accelerator. The canonical `state_hash` is derived server-side from the state you pass inline as `state_json` (echoed back as `base_state_hash`) — there is no separate "save" step. `create_scenario` returns `base_state_ref`; `compare_scenarios` returns it under `summary.inputs.base_state_ref`. Reuse that handle as `base.state_ref` instead of inlining state. Refs have an approximately 60-minute sliding TTL that refreshes on each use; on `state_ref_expired`, re-send the full `state_json` in that same call. Supplying `state_json` inline always works and takes precedence; if you don't yet know the hash, pass `{"state_hash": "sha256:pending"}` and let the server resolve it from `state_json`.
+- **BaseRef**: identifies the base plan: `{"state_hash": "sha256:…"}`, or `state_hash_without_notes` (the same without the plan's notes and dates), or both, plus an optional `"state_ref": "st_…"` in-session accelerator. The canonical `state_hash` is derived server-side from the state you pass inline as `state_json` (echoed back as `base_state_hash`) — there is no separate "save" step. `create_scenario` returns `base_state_ref`; `compare_scenarios` returns it under `summary.inputs.base_state_ref`. Reuse that handle as `base.state_ref` instead of inlining state. Refs have an approximately 60-minute sliding TTL that refreshes on each use; on `state_ref_expired`, re-send the full `state_json` in that same call. Supplying `state_json` inline always works and takes precedence; if you don't yet know the hash, pass `{"state_hash": "sha256:pending"}` and let the server resolve it from `state_json`.
 - **Authority boundaries**: the `UserState` owns current facts (mutated only via `manage_state`); a Snapshot is an immutable point-in-time record; a Scenario owns hypothetical intent only. Computed outcomes live in none of them — always re-derived.
 - Distinct from `compare_return_assumptions`, which varies return assumptions on a single balance — these tools compare whole _plans_.
 
@@ -28,7 +28,7 @@ Create, apply, and compare plan scenarios — "what if" deltas (retire at 60, sa
 
 The response nests the scenario document under its `scenario` key — small, portable JSON the client owns — and returns `base_state_ref` for reuse as `base.state_ref` while live. Store the scenario document (not the whole response) and pass it to `compare_scenarios` (or `apply_scenario`). Overrides are validated against the base: dangling target ids and no-ops surface as warnings, never silent drops.
 
-- `base` is `{"state_hash": …, "state_ref"?: …}`.
+- `base` is `{"state_hash"?: …, "state_hash_without_notes"?: …, "state_ref"?: …}`, with at least one hash. The saved scenario gets the `state_hash` of the plan it was checked against, whatever hash you passed, and that plan's `state_hash_without_notes` if you passed one.
 - `overrides` are ordered, typed, each tagged by `kind`; amounts in cents.
 - `description` defaults to a generated summary of the overrides.
 - `state_json` is optional when `base.state_ref` is still live; it takes precedence when given.
@@ -60,7 +60,7 @@ Provide **either** `base` + `scenarios` **or** a `scenario_set`, not both.
 
 The response is file URLs plus a compact inline summary, including `summary.inputs.base_state_ref` for reuse as `base.state_ref` while live. The per-month timelines live in the data file only.
 
-**Warnings**: base drift (scenario authored against a different `state_hash`), dangling override targets (skipped for this run), and no-ops all surface as warnings — a scenario is never silently uncomparable. Global warnings are top-level; per-scenario warnings sit on each entry under `outputs.scenarios[].warnings`.
+**Warnings**: `base_drift` (the scenario was saved for a different plan, such as this one before an edit), `base_unverified` (FinPlan can't tell which plan it was saved for, because its `state_hash` also covers the plan's notes, or is `sha256:pending`), dangling override targets (skipped for this run), and no-ops all surface as warnings — a scenario is never silently uncomparable. Global warnings are top-level; per-scenario warnings sit on each entry under `outputs.scenarios[].warnings`.
 
 ## Typical workflow
 

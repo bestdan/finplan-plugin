@@ -40,7 +40,7 @@ the comparative arithmetic yourself.
    pass inline** — there is no separate "save" step. Keep the full state JSON around and
    pass it as `state_json` to the scenario tools; `state_json` is authoritative and the
    server canonicalizes it, echoing the resolved hash back (as `inputs.base_state_hash`
-   from `compare_scenarios`, or in a `base_drift` warning from `create_scenario`). If you
+   from `compare_scenarios`, or as `base_state_hash` from `create_scenario`). If you
    already know that hash (e.g. from an earlier call this session), set `base` to
    `{"state_hash": "<that hash>"}` to pin it; otherwise pass `{"state_hash": "sha256:pending"}`
    and let the server resolve from `state_json`. Every scenario is authored against this
@@ -106,11 +106,10 @@ context. Read `urls.schema` (small) to confirm the field names/paths for the
 timelines before you write the chart JS.
 
 Surface any warnings compare_scenarios returns (base drift, dropped goals) in your
-chat reply — a scenario is never silently uncomparable. One exception: a `base_drift`
-warning that fires only because you passed the `sha256:pending` placeholder (with
-`state_json` supplied and authoritative) is expected plumbing, not a real mismatch —
-don't surface it. Surface `base_drift` only when a real, previously-known base hash no
-longer matches the state.
+chat reply — a scenario is never silently uncomparable. `base_drift` means that a
+scenario was saved for a different plan, such as this one before an edit. `base_unverified`
+means that FinPlan can't tell which plan it was saved for: say that, not that the plan
+changed.
 
 ## Step 5: Render the comparison page
 

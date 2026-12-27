@@ -103,9 +103,9 @@ disk — **never read `urls.data` into context**, and never label a pre-tax numb
 The per-month timeline lives in the data file only; read `urls.schema` (small) to confirm the
 exact field names/paths before writing the chart JS or the `jq` queries.
 
-Suppress the expected `base_drift` warning that fires only from passing the `sha256:pending`
-placeholder with an authoritative `state_json`; surface every other warning (dangling
-override targets, no-ops, dropped goals) in your chat reply. Note `goal_deltas` may come back
+Surface every warning (base drift, dangling override targets, no-ops, dropped goals) in your
+chat reply. `base_unverified` means that FinPlan can't tell which plan the scenario was saved
+for: say that, not that the plan changed. Note `goal_deltas` may come back
 empty for a pure `retirement_age` override — render the empty-state in that case (Step 3.4)
 rather than treating it as an error.
 

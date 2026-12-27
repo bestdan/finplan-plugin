@@ -116,11 +116,10 @@ tile and the fan chart agree — and label the tiles with their basis ("after-ta
 reader is never comparing two different numbers on one page.
 
 Surface any warnings `compare_scenarios` returns (base drift, dangling override targets,
-no-ops, dropped goals) in your chat reply — a scenario is never silently uncomparable. One
-exception: a `base_drift` warning that fires only because you passed the `sha256:pending`
-placeholder (with `state_json` supplied and authoritative) is expected plumbing, not a real
-mismatch — don't surface it. Surface `base_drift` only when a **real, previously-known**
-base hash no longer matches the state.
+no-ops, dropped goals) in your chat reply — a scenario is never silently uncomparable.
+`base_drift` means that a scenario was saved for a different plan, such as this one before an
+edit. `base_unverified` means that FinPlan can't tell which plan it was saved for: say that,
+not that the plan changed.
 
 ## Step 5: Render the fully offline comparison page
 
