@@ -10,8 +10,8 @@ the day a newer schema ships, the server's answer flips to ``current: false`` an
 - An entry that says ``current: true`` is used with no request for a day after the server
   last confirmed it. After that, the next run revalidates it with a conditional GET
   (``If-None-Match`` with the stored ``ETag``, which the server derives from the
-  response's metadata: everything but the schema, ``current`` and ``superseded_by``
-  included): a 304 confirms it, a 200 replaces it. When the revalidation gets no usable
+  response's other fields: everything but the state's schema, ``current`` and
+  ``superseded_by`` included): a 304 confirms it, a 200 replaces it. When the revalidation gets no usable
   answer (offline, rate-limited, a server error, or another fingerprint's schema), the
   cached entry is kept, the file is still checked against it, and the output reports its
   currency as unknown (``current: null``) rather than failing.
