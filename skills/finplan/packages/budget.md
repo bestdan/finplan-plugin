@@ -52,7 +52,7 @@ Both create tools, and the items `manage_state` stores, take `amount_steps`: `[{
 
 **Summarize a state directly.** Pass one of `state_json`, `state_path` or `state_ref` (the same inputs `build_snapshot` takes) instead of copying the state's `income_streams` and `expenses` into `income_streams_json` / `expenses_json`. The result is identical; mixing the two is rejected.
 
-**Before and after.** Add a second state through one of `compare_state_json`, `compare_state_path` or `compare_state_ref`. The result carries `base_summary`, `compare_summary`, and a `diff`: income and expense lines `added`, `removed` and `changed` (matched by line `id`, with `changed_fields` and the monthly amount change), each list's `unchanged_count`, and `monthly_surplus_change_cents`. Line amounts in the diff are those in force on `as_of_date`, so a step dated later changes `changed_fields` but not the amount; the surplus change counts only lines active on `as_of_date`.
+**Before and after.** Add a second state through one of `compare_state_json`, `compare_state_path` or `compare_state_ref`. The result carries `base_summary`, `compare_summary`, and a `diff`: income and expense lines `added`, `removed` and `changed` (matched by line `id`, with `changed_fields` and the monthly amount change), each list's `unchanged_count`, and `monthly_surplus_change_cents`. Line amounts in the diff are those in force on `as_of_date`, so a step dated later changes `changed_fields` but not the amount; the surplus change counts only lines active on `as_of_date`. A line that differs only in its notes is unchanged.
 
 ### reconcile_expenses_with_actuals
 
