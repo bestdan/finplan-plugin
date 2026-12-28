@@ -25,6 +25,7 @@ Provide exactly one of `state_json` or `state_ref` (`state_path` is local transp
 - `dry_run=true` validates and migrates the state without building a snapshot, and skips the projection: a cheap "is this state usable?" check. It returns `{success, valid, migrated, errors, warnings, schema_drift, migrated_state?}`.
 - `assumption_preset` is `"standard"` (default), `"conservative"`, or `"optimistic"`. The `stocks_`, `bonds_` and `cash_` `return` / `volatility` parameters override that preset.
 - `inflation` (e.g. 0.025 = 2.5%) inflates real-terms goal targets to nominal before computing each goal's projected progress. It defaults to the engine's canonical rate (2.5%); pass 0 to disable. It is recorded in the snapshot's assumptions stamp.
+- `derived.income` is the person's and spouse's stated pay plus the pre-tax recurring income active on `as_of`, by its dates and its start and end ages. `salary` items are not added, because the stated pay covers them. Income whose age rule names a person the plan does not have is left out, and `warnings` names it.
 - The full `finplan_snapshot` document stays in the file store ([don't load it into context](../SKILL.md#data-files-stay-out-of-context)); the compact `derived` and `provenance` blocks come back inline.
 
 ### diff_snapshots

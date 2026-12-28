@@ -43,7 +43,7 @@ Pass `state_json` to derive the funded balance from accounts linked to the goal'
 
 ### project_goal_progress
 
-- `state_json` derives the funded starting balance from linked accounts. For a goal that states no contribution of its own, it also funds the goal each month from those accounts' pins (capped at the contribution limits) plus any employer match; an unpinned linked account adds nothing. `contribution_source` says which applied, and `contribution_warnings` flags a goal figure that disagrees with its accounts or a flat face-value contribution over ten years or more.
+- `state_json` derives the funded starting balance from linked accounts. For a goal that states no contribution of its own, it also funds the goal each month from those accounts' pins (capped at the contribution limits) plus any employer match; an unpinned linked account adds nothing. `contribution_source` says which applied, and `contribution_warnings` flags a goal figure that disagrees with its accounts, a flat face-value contribution over ten years or more, or a salary or bonus the match left out because its start or end age is that of a person the plan does not have.
 - `annual_return_rate` defaults to 0.07; `annual_volatility` > 0 spreads the output into a p10/p25/p50/p75/p90 band.
 - Omit `months_ahead` to project to the goal's own `target_date`.
 - `monthly_income_cents` is only used for percentage-income goals.
@@ -54,7 +54,7 @@ Pass `state_json` to derive the funded balance from accounts linked to the goal'
 
 Same projection as `project_goal_progress`, sampled from today through the horizon.
 
-- `state_json` derives the funded starting balance from linked accounts. For a goal that states no contribution of its own, it also funds the goal each month from those accounts' pins (capped at the contribution limits) plus any employer match; an unpinned linked account adds nothing. `contribution_source` says which applied, and `contribution_warnings` flags a goal figure that disagrees with its accounts or a flat face-value contribution over ten years or more.
+- `state_json` derives the funded starting balance from linked accounts. For a goal that states no contribution of its own, it also funds the goal each month from those accounts' pins (capped at the contribution limits) plus any employer match; an unpinned linked account adds nothing. `contribution_source` says which applied, and `contribution_warnings` flags a goal figure that disagrees with its accounts, a flat face-value contribution over ten years or more, or a salary or bonus the match left out because its start or end age is that of a person the plan does not have.
 - `annual_volatility` > 0 spreads each point into a p10/p25/p50/p75/p90 band.
 - Omit `months_ahead` to run to the goal's own `target_date`.
 - `step_months` defaults to 12 (annual); 1 = monthly.
