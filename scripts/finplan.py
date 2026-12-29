@@ -1864,6 +1864,9 @@ _NON_PROJECTED_ACCOUNT_TYPES: frozenset[str] = frozenset(
 # neither a linked goal's target_date nor --horizon-months. Matches the default
 # documented for `project_plan` in skills/finplan/packages/projection.md.
 _DEFAULT_HORIZON_MONTHS = 360
+# The standalone script cannot import finplan_core. A test checks this against
+# the server's MAX_PLAN_HORIZON_MONTHS.
+_MAX_PROJECTION_HORIZON_MONTHS = 1200
 
 # The plugin's own MCP config names the server whose downloads --from-url accepts.
 _mcp_config = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, ".mcp.json")
@@ -2469,6 +2472,14 @@ def _cmd_projection_input(args: argparse.Namespace) -> int:
         )
         return EXIT_VALIDATION
 
+    if args.horizon_months is not None and args.horizon_months > _MAX_PROJECTION_HORIZON_MONTHS:
+        print(
+            f"error: --horizon-months {args.horizon_months} exceeds the run_projection limit "
+            f"of {_MAX_PROJECTION_HORIZON_MONTHS} months",
+            file=sys.stderr,
+        )
+        return EXIT_VALIDATION
+
     raw_accounts = document.get("accounts")
     raw_goals = document.get("goals")
     # An absent section is an empty one — a document with no goals is ordinary. A
@@ -2605,6 +2616,17 @@ def _cmd_projection_input(args: argparse.Namespace) -> int:
         if caveat is not None:
             warnings.append(f"{account_id}: {caveat}")
         months, basis, horizon_warning = _horizon_for(item, goals_by_id, as_of, args.horizon_months)
+        if months > _MAX_PROJECTION_HORIZON_MONTHS:
+            goal_id = item["goal_id"]
+            goal = goals_by_id[goal_id]
+            name = goal.get("name") or goal_id
+            print(
+                f"error: goal {name!r} ({goal_id}) target_date {goal['target_date']} is "
+                f"{months} months away, exceeding the run_projection limit of "
+                f"{_MAX_PROJECTION_HORIZON_MONTHS} months",
+                file=sys.stderr,
+            )
+            return EXIT_VALIDATION
         if horizon_warning is not None:
             warnings.append(f"{account_id}: {horizon_warning}")
         entries.append(

@@ -122,10 +122,11 @@ with its return assumptions added, go into `run_projections` as its `projections
 array. Real-estate and liability accounts are projected by nothing and come back under
 `skipped_accounts`, as `project_plan` reports them.
 
-`$horizon` below is the `time_horizon_months` for every account. Two things the `jq`
-form cannot do are worth the dispatcher instead: dating each account's horizon from its
-linked goal's `target_date`, and refusing the extract when an account it would project
-is earmarked to a goal the document does not contain. A stale earmark on a skipped
+`$horizon` below is the `time_horizon_months` for every account, at most 1,200. Two things the
+`jq` form cannot do are worth the dispatcher instead: dating each account's horizon from its
+linked goal's `target_date`, and refusing the extract when an account it would project is
+earmarked to a goal the document does not contain, or to one more than 1,200 months away,
+which it names. It refuses a `--horizon-months` above 1,200 too. A stale earmark on a skipped
 real-estate or liability account, or on an account outside the `--goal`/`--account`
 slice, does not block it. It emits the same shape, with a `horizon_basis` on
 each entry and the caveats in `warnings`, and it keeps the document out of context the
