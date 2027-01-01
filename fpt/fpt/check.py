@@ -229,9 +229,10 @@ def _fetch_schema(
             "Retry later. The state file was not checked.",
             source=origin,
         ) from exc
-    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
-        # http.client.HTTPException is not an OSError: a body cut off mid-read
-        # (IncompleteRead) or a malformed FPT_SERVER_URL (InvalidURL) raises it.
+    except (urllib.error.URLError, http.client.HTTPException, UnicodeError, OSError) as exc:
+        # Neither is an OSError. HTTPException: a body cut off mid-read (IncompleteRead) or
+        # an FPT_SERVER_URL host with a space (InvalidURL). UnicodeError: a host IDNA cannot
+        # encode, such as one with an empty label ("x..invalid").
         raise FptError(
             ExitCode.NETWORK,
             f"cannot reach {origin} for the state schema: {getattr(exc, 'reason', exc)}",

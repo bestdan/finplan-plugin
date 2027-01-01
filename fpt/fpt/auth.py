@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import http.client
 import json
 import os
 import queue
@@ -395,12 +396,16 @@ def _send(
             "Try again; if it persists, run `fpt auth login` again from the start.",
             source="server",
         ) from exc
-    except (urllib.error.URLError, OSError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, UnicodeError, OSError) as exc:
+        # Neither is an OSError. HTTPException: a host with a space (InvalidURL) or a body
+        # cut off mid-read (IncompleteRead). UnicodeError: a host IDNA cannot encode, such
+        # as one with an empty label ("x..invalid").
         reason = getattr(exc, "reason", exc)
         raise FptError(
             ExitCode.NETWORK,
             f"{what}: cannot reach {request.full_url.split('?')[0]} ({reason})",
-            "Check the network, or that the server's host is allowed in the sandbox.",
+            f"Check the network and {SERVER_ENV}, or that the server's host is allowed in "
+            "the sandbox.",
             source="network",
         ) from exc
     if len(body) > MAX_RESPONSE_BYTES:
@@ -436,7 +441,7 @@ def _error_code(exc: urllib.error.HTTPError) -> str | None:
         if len(raw) > MAX_RESPONSE_BYTES:
             return None
         body: Any = json.loads(raw)
-    except (ValueError, OSError):
+    except (ValueError, OSError, http.client.HTTPException):
         return None
     if isinstance(body, dict):
         error = cast("dict[str, Any]", body).get("error")
@@ -495,7 +500,13 @@ class _CallbackHandler(BaseHTTPRequestHandler):
     """Answers the browser's request to the loopback redirect and hands its URL over."""
 
     def do_GET(self) -> None:  # noqa: N802 - the http.server hook name
-        parsed = urllib.parse.urlsplit(self.path)
+        try:
+            # Any local program can send a target urlsplit rejects ("http://[").
+            parsed = urllib.parse.urlsplit(self.path)
+        except ValueError:
+            self.send_response(404)
+            self.end_headers()
+            return
         owner = cast("_CallbackServer", self.server)
         if parsed.path == "/" and owner.authorize_url:
             # The short link printed for this machine: the authorize URL is long enough to
